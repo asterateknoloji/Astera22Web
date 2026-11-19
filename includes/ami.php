@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/ami_client.php';
+
 function pbx_odbc_sql(string $sql, bool $delimited = false): array
 {
     $sql = rtrim($sql, " \t\n\r\0\x0B;") . ";\n";
@@ -505,61 +507,13 @@ function pbx_status(?string $deptId = null): array
     ];
 }
 
-function pbx_ami_core_channels(): array
+function pbx_ami_core_channels(?array $live = null): array
 {
-    $errorNumber = 0;
-    $errorMessage = '';
-    $socket = @fsockopen(PBX_HOST, AMI_PORT, $errorNumber, $errorMessage, 1.5);
-    if (!is_resource($socket)) {
-        return [];
-    }
-    stream_set_timeout($socket, 2);
-    $actionId = 'astera-blf-' . bin2hex(random_bytes(5));
-    fwrite($socket, "Action: Login\r\nUsername: " . AMI_USER
-        . "\r\nSecret: " . AMI_SECRET . "\r\nEvents: off\r\n\r\n");
-
-    $readMessage = static function ($stream): ?array {
-        $lines = [];
-        while (!feof($stream)) {
-            $line = fgets($stream);
-            if ($line === false) {
-                return null;
-            }
-            $line = rtrim($line, "\r\n");
-            if ($line === '') {
-                break;
-            }
-            if (str_contains($line, ':')) {
-                [$key, $value] = explode(':', $line, 2);
-                $lines[strtolower(trim($key))] = trim($value);
-            }
-        }
-        return $lines ?: null;
-    };
-
-    $login = $readMessage($socket);
-    if (strtolower((string) ($login['response'] ?? '')) !== 'success') {
-        fclose($socket);
-        return [];
-    }
-    fwrite($socket, "Action: CoreShowChannels\r\nActionID: {$actionId}\r\n\r\n");
-    $events = [];
-    while (!feof($socket)) {
-        $message = $readMessage($socket);
-        if ($message === null) {
-            break;
-        }
-        $event = strtolower((string) ($message['event'] ?? ''));
-        if ($event === 'coreshowchannel') {
-            $events[] = $message;
-        }
-        if ($event === 'coreshowchannelscomplete') {
-            break;
-        }
-    }
-    fwrite($socket, "Action: Logoff\r\n\r\n");
-    fclose($socket);
-    return $events;
+    $live ??= ami_live_views(['channels']);
+    return array_values(array_filter(
+        (array) ($live['views']['channels']['events'] ?? []),
+        static fn(array $event): bool => strtolower((string) ($event['event'] ?? '')) === 'coreshowchannel'
+    ));
 }
 
 function pbx_ami_database_apply(array $operations): array
@@ -567,85 +521,38 @@ function pbx_ami_database_apply(array $operations): array
     if (!$operations) {
         return ['ok' => true, 'code' => 0, 'output' => ''];
     }
-    $errorNumber = 0;
-    $errorMessage = '';
-    $socket = @fsockopen(PBX_HOST, AMI_PORT, $errorNumber, $errorMessage, 2);
-    if (!is_resource($socket)) {
-        return [
-            'ok' => false,
-            'code' => $errorNumber ?: 1,
-            'output' => 'AMI bağlantısı kurulamadı: ' . $errorMessage,
-        ];
-    }
-    stream_set_timeout($socket, 15);
-    $readMessage = static function ($stream): ?array {
-        $message = [];
-        while (!feof($stream)) {
-            $line = fgets($stream);
-            if ($line === false) {
-                return null;
-            }
-            $line = rtrim($line, "\r\n");
-            if ($line === '') {
-                break;
-            }
-            if (str_contains($line, ':')) {
-                [$key, $value] = explode(':', $line, 2);
-                $message[strtolower(trim($key))] = trim($value);
-            }
-        }
-        return $message ?: null;
-    };
-    $clean = static fn(mixed $value): string =>
-        str_replace(["\r", "\n"], '', (string) $value);
-
-    fwrite($socket, "Action: Login\r\nUsername: " . $clean(AMI_USER)
-        . "\r\nSecret: " . $clean(AMI_SECRET) . "\r\nEvents: off\r\n\r\n");
-    $login = $readMessage($socket);
-    if (strtolower((string) ($login['response'] ?? '')) !== 'success') {
-        fclose($socket);
-        return ['ok' => false, 'code' => 1, 'output' => 'AMI oturumu açılamadı'];
-    }
-
-    $pending = [];
-    $payload = '';
-    foreach (array_values($operations) as $index => $operation) {
-        $actionId = 'astera-db-' . $index . '-' . bin2hex(random_bytes(3));
+    $actions = [];
+    foreach (array_values($operations) as $operation) {
         $kind = (string) ($operation['action'] ?? '');
-        $payload .= 'Action: ' . ($kind === 'delete_tree' ? 'DBDelTree' : 'DBPut')
-            . "\r\nActionID: {$actionId}\r\n"
-            . 'Family: ' . $clean($operation['family'] ?? '') . "\r\n";
-        if ($kind !== 'delete_tree') {
-            $payload .= 'Key: ' . $clean($operation['key'] ?? '') . "\r\n"
-                . 'Val: ' . $clean($operation['value'] ?? '') . "\r\n";
-        }
-        $payload .= "\r\n";
-        $pending[$actionId] = true;
+        $actions[] = $kind === 'delete_tree'
+            ? ['Action' => 'DBDelTree', 'Family' => $operation['family'] ?? '']
+            : [
+                'Action' => 'DBPut',
+                'Family' => $operation['family'] ?? '',
+                'Key' => $operation['key'] ?? '',
+                'Val' => $operation['value'] ?? '',
+            ];
     }
-    fwrite($socket, $payload);
-
     $errors = [];
-    while ($pending && !feof($socket)) {
-        $message = $readMessage($socket);
-        if ($message === null) {
-            break;
-        }
-        $actionId = (string) ($message['actionid'] ?? '');
-        if ($actionId === '' || !isset($pending[$actionId])) {
+    $unanswered = 0;
+    foreach (ami_request_many($actions, 0.0, 15.0) as $result) {
+        if ($result['response'] === null) {
+            if (str_starts_with($result['error'], 'AMI bağlantısı kurulamadı')
+                || str_starts_with($result['error'], 'AMI kimlik')) {
+                return ['ok' => false, 'code' => 1, 'output' => $result['error']];
+            }
+            $unanswered++;
             continue;
         }
-        unset($pending[$actionId]);
-        if (strtolower((string) ($message['response'] ?? '')) !== 'success') {
-            $detail = (string) ($message['message'] ?? 'Bilinmeyen AMI hatası');
+        if (strtolower((string) ($result['response']['response'] ?? '')) !== 'success') {
+            $detail = (string) ($result['response']['message'] ?? 'Bilinmeyen AMI hatası');
             if (!str_contains(strtolower($detail), 'not found')) {
                 $errors[] = $detail;
             }
         }
     }
-    fwrite($socket, "Action: Logoff\r\n\r\n");
-    fclose($socket);
-    if ($pending) {
-        $errors[] = count($pending) . ' AstDB işlemi yanıt vermedi';
+    if ($unanswered) {
+        $errors[] = $unanswered . ' AstDB işlemi yanıt vermedi';
     }
     return [
         'ok' => !$errors,
@@ -682,15 +589,22 @@ function pbx_blf_status(string $deptId): array
         }
     }
 
-    $result = pbx_ssh(implode("\n", [
-        "echo '===ENDPOINTS==='",
-        "asterisk -rx 'pjsip show endpoints'",
-        "echo '===CHANNELS==='",
-        "asterisk -rx 'core show channels concise'",
-    ]));
-    $text = (string) ($result['output'] ?? '');
-    $endpointText = section($text, 'ENDPOINTS', 'CHANNELS');
-    $channelText = section($text, 'CHANNELS', null);
+    $live = ami_live_views(['endpoints', 'channels_concise', 'channels']);
+    if ($live['ok']) {
+        $result = ['ok' => true];
+        $endpointText = (string) $live['views']['endpoints']['output'];
+        $channelText = (string) $live['views']['channels_concise']['output'];
+    } else {
+        $result = pbx_ssh(implode("\n", [
+            "echo '===ENDPOINTS==='",
+            "asterisk -rx 'pjsip show endpoints'",
+            "echo '===CHANNELS==='",
+            "asterisk -rx 'core show channels concise'",
+        ]));
+        $text = (string) ($result['output'] ?? '');
+        $endpointText = section($text, 'ENDPOINTS', 'CHANNELS');
+        $channelText = section($text, 'CHANNELS', null);
+    }
     $registered = [];
     if (preg_match_all('/Contact:\s+([^\/\s<]+)\//', $endpointText, $matches)) {
         $registered = array_fill_keys(array_unique($matches[1]), true);
@@ -728,7 +642,7 @@ function pbx_blf_status(string $deptId): array
         }
     }
     $amiChannels = [];
-    foreach (pbx_ami_core_channels() as $amiChannel) {
+    foreach (pbx_ami_core_channels($live['ok'] ? $live : null) as $amiChannel) {
         $name = (string) ($amiChannel['channel'] ?? '');
         if ($name !== '') {
             $amiChannels[$name] = $amiChannel;
@@ -773,11 +687,29 @@ function pbx_blf_status(string $deptId): array
                 + (int) $durationMatch[3];
         }
         $amiExtension = $digits($amiChannel['exten'] ?? '');
+        $channelExten = $amiExtension !== ''
+            ? $amiExtension
+            : $digits((string) ($parts[2] ?? ''));
+        $amiCallerName = trim((string) ($amiChannel['calleridname'] ?? ''), " \"\t");
+        $amiCallerNum = (string) ($amiChannel['calleridnum'] ?? '');
+        $clickToCallLeg = function_exists('url_trigger_is_click_to_call_agent_leg')
+            ? url_trigger_is_click_to_call_agent_leg(
+                $amiCallerName,
+                $amiCallerNum,
+                $ownExtension,
+                $channelExten,
+                $application
+            )
+            : (
+                function_exists('url_trigger_is_click_to_call_caller')
+                && url_trigger_is_click_to_call_caller($amiCallerName)
+            );
         $incomingCaller = $digits($amiChannel['calleridnum'] ?? '');
         if (
             strlen($incomingCaller) < 7
             || isset($trunkNumbers[$incomingCaller])
             || ($application === 'Dial' && $amiExtension !== $ownExtension)
+            || $clickToCallLeg
         ) {
             $incomingCaller = '';
         }
@@ -899,9 +831,15 @@ function pbx_blf_status(string $deptId): array
             // harici CallerID numarası her dahili için korunur.
             $peer = $incomingCaller;
         }
+        if ($clickToCallLeg && $application !== 'Dial') {
+            $peer = '';
+        }
         $direction = $incomingCaller !== ''
             ? 'incoming'
             : ($application === 'Dial' ? 'outgoing' : 'incoming');
+        if ($clickToCallLeg && $application !== 'Dial') {
+            $direction = 'outgoing';
+        }
 
         if ($bridgedChannel !== '' || $amiBridge !== '') {
             $states[$sip]['state'] = 'talking';
@@ -910,6 +848,7 @@ function pbx_blf_status(string $deptId): array
             $states[$sip]['call_id'] = $callId;
             $states[$sip]['call_age'] = $callAge;
             $states[$sip]['direction'] = $direction;
+            $states[$sip]['skip_url_trigger'] = $clickToCallLeg;
         } elseif (str_contains($state, 'ring') || str_contains($amiState, 'ring') || $application === 'Dial') {
             $states[$sip]['state'] = 'ringing';
             $states[$sip]['peer'] = $peer;
@@ -917,6 +856,7 @@ function pbx_blf_status(string $deptId): array
             $states[$sip]['call_id'] = $callId;
             $states[$sip]['call_age'] = $callAge;
             $states[$sip]['direction'] = $direction;
+            $states[$sip]['skip_url_trigger'] = $clickToCallLeg;
         }
     }
 
@@ -944,6 +884,7 @@ function pbx_blf_status(string $deptId): array
         $states[$targetSip]['call_id'] = (string) ($callerState['call_id'] ?? '');
         $states[$targetSip]['call_age'] = max(0, (int) ($callerState['call_age'] ?? 0));
         $states[$targetSip]['direction'] = 'incoming';
+        $states[$targetSip]['skip_url_trigger'] = !empty($callerState['skip_url_trigger']);
     }
 
     return [
@@ -992,6 +933,43 @@ function pbx_cdr_has_native_tenant(): bool
     return $available;
 }
 
+function pbx_cdr_panel_extension_clause(?string $deptId = null, string $alias = ''): ?string
+{
+    $allowedIds = function_exists('panel_user_allowed_extension_ids')
+        ? panel_user_allowed_extension_ids()
+        : null;
+    if ($allowedIds === null) {
+        return null;
+    }
+    if (!$allowedIds) {
+        return 'FALSE';
+    }
+    $allowed = array_flip($allowedIds);
+    $clauses = [];
+    $column = static fn(string $name): string => $alias !== '' ? $alias . '.' . $name : $name;
+    foreach (store_read('extensions') as $extension) {
+        if (!isset($allowed[(string) ($extension['id'] ?? '')])
+            || ($deptId !== null && (string) ($extension['dept'] ?? '') !== $deptId)) {
+            continue;
+        }
+        $number = (string) ($extension['exten'] ?? '');
+        $sipUser = sip_user($extension);
+        if ($number !== '') {
+            $quoted = pbx_sql_literal($number);
+            $clauses[] = $column('src_normalized') . " = {$quoted}";
+            $clauses[] = $column('dst_normalized') . " = {$quoted}";
+            $clauses[] = $column('outbound_cnum') . " = {$quoted}";
+            $clauses[] = $column('cnum') . " = {$quoted}";
+        }
+        if ($sipUser !== '') {
+            $channel = pbx_sql_literal('%/' . $sipUser . '-%');
+            $clauses[] = $column('channel') . " ILIKE {$channel}";
+            $clauses[] = $column('dstchannel') . " ILIKE {$channel}";
+        }
+    }
+    return $clauses ? '(' . implode(' OR ', array_unique($clauses)) . ')' : 'FALSE';
+}
+
 function pbx_cdr_filter_clauses(?string $deptId = null, array $filters = [], bool $includeCursor = true): array
 {
     $clauses = [];
@@ -1005,6 +983,10 @@ function pbx_cdr_filter_clauses(?string $deptId = null, array $filters = [], boo
                 . pbx_sql_literal($code . '|%') . " OR dcontext LIKE "
                 . pbx_sql_literal('%-' . $code) . ')';
         }
+    }
+    $panelExtensionClause = pbx_cdr_panel_extension_clause($deptId);
+    if ($panelExtensionClause !== null) {
+        $clauses[] = $panelExtensionClause;
     }
     $dateFrom = trim((string) ($filters['date_from'] ?? ''));
     if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom)) {
@@ -1204,6 +1186,10 @@ function pbx_trunk_report(?string $deptId = null, array $filters = []): array
                 . pbx_sql_literal($code . '|%') . ' OR c.dcontext LIKE '
                 . pbx_sql_literal('%-' . $code) . ')';
         }
+    }
+    $panelExtensionClause = pbx_cdr_panel_extension_clause($deptId, 'c');
+    if ($panelExtensionClause !== null) {
+        $clauses[] = $panelExtensionClause;
     }
     $dateFrom = trim((string) ($filters['date_from'] ?? ''));
     if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateFrom)) {

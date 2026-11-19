@@ -796,7 +796,12 @@ details > summary { cursor: pointer; }
 /* ---------- Flat surfaces (replace legacy decorative gradients) ---------- */
 .network-intro, .provisioning-intro, .security-intro, .license-hero, .crm-profile { background: var(--card); }
 .crm-live-note { background: var(--ok-soft); }
-.modal-card:has(.extension-form) { padding: var(--modal-pad); background: var(--card); }
+.modal-card:has(.extension-form) {
+    padding: var(--modal-pad);
+    background: var(--card);
+    overflow: hidden;
+    max-height: calc(100dvh - 20px);
+}
 .extension-avatar { background: var(--brand); }
 
 /* ---------- Security ---------- */
@@ -905,6 +910,34 @@ details > summary { cursor: pointer; }
     .top-actions .pill { font-size: 11.5px; padding: 0 8px; }
     .modal-actions { flex-wrap: wrap; }
     .modal-actions .btn { flex: 1 1 auto; }
+}
+.permission-tree {
+    display: grid;
+    gap: 10px;
+    margin-top: 10px;
+}
+.permission-branch {
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--card);
+}
+.permission-branch-title {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-height: 42px;
+    margin: 0;
+    padding: 9px 12px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--line);
+}
+.permission-branch-title small {
+    margin-left: auto;
+    color: var(--muted);
+}
+.permission-branch-children {
+    padding: 11px 14px 12px 38px;
 }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }

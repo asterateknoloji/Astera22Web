@@ -66,6 +66,25 @@ function require_login(): void
         }
         redirect('login.php');
     }
+    if (!empty($_SESSION['panel_user_id']) && function_exists('panel_user_find')) {
+        $panelUser = panel_user_find((int) $_SESSION['panel_user_id']);
+        if (!$panelUser || empty($panelUser['active'])) {
+            $_SESSION = [];
+            session_destroy();
+            if (is_api_request()) {
+                json_out(['ok' => false, 'error' => 'Kullanıcı hesabı pasif veya silinmiş'], 401);
+            }
+            redirect('login.php');
+        }
+        $_SESSION['user'] = (string) $panelUser['username'];
+        $_SESSION['user_dept'] = (string) $panelUser['dept_id'];
+        $_SESSION['dept'] = (string) $panelUser['dept_id'];
+        $_SESSION['panel_user_role'] = (string) $panelUser['role_code'];
+        $_SESSION['panel_user_pages'] = panel_user_permissions((int) $panelUser['user_id']);
+        $_SESSION['panel_can_listen_recordings'] = !empty($panelUser['can_listen_recordings']);
+        $_SESSION['panel_extension_scope'] = (string) ($panelUser['extension_scope'] ?? 'all');
+        $_SESSION['panel_extension_ids'] = panel_user_extension_ids((int) $panelUser['user_id']);
+    }
 }
 
 function is_api_request(): bool
@@ -87,6 +106,25 @@ function nav_active(string $page): string
 function codecs_list(): array
 {
     return ['alaw', 'ulaw', 'g722', 'gsm', 'g729', 'opus'];
+}
+
+function pbx_disposition_label(string $disposition): string
+{
+    return match (strtoupper(trim($disposition))) {
+        'ANSWERED' => 'Cevaplandı',
+        'NO ANSWER' => 'Cevapsız',
+        'BUSY' => 'Meşgul',
+        'FAILED' => 'Başarısız',
+        'CONGESTION' => 'Tıkanıklık',
+        'CHANUNAVAIL' => 'Kanal yok',
+        default => $disposition,
+    };
+}
+
+/** @return list<string> */
+function pbx_trunk_outcome_headers(): array
+{
+    return ['Cevaplanan', 'Cevapsız', 'Başarısız', 'Meşgul'];
 }
 
 function pbx_ws_url(): string

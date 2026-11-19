@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOURCE_DIR=/var/www/astera/data/generated
+changed_files=''
+
+declare -A TARGETS=(
+    [pjsip.conf]=/etc/asterisk/pjsip.conf
+    [pjsip_endpoints.conf]=/etc/asterisk/pjsip_endpoints.conf
+    [pjsip_trunks.conf]=/etc/asterisk/pjsip_trunks.conf
+    [extensions.conf]=/etc/asterisk/extensions.conf
+    [queues_web.conf]=/etc/asterisk/queues_web.conf
+    [voicemail_web.conf]=/etc/asterisk/voicemail_web.conf
+    [confbridge_web.conf]=/etc/asterisk/confbridge_web.conf
+    [res_parking_web.conf]=/etc/asterisk/res_parking_web.conf
+    [musiconhold_web.conf]=/etc/asterisk/musiconhold_web.conf
+    [features_web.conf]=/etc/asterisk/features_web.conf
+    [http.conf]=/etc/asterisk/http.conf
+    [system.conf]=/etc/dahdi/system.conf
+    [chan_dahdi_web.conf]=/etc/asterisk/chan_dahdi_web.conf
+)
+
+provision_custom_extension_files() {
+    local include_line code path temp
+    [[ -f "$SOURCE_DIR/extensions.conf" ]] || return 0
+    while IFS= read -r include_line; do
+        code="${include_line#*from-}"
+        code="${code%_custom.conf\"}"
+        [[ "$code" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+        path="/etc/asterisk/from-${code}_custom.conf"
+        [[ -e "$path" ]] && continue
+        temp="$(mktemp /etc/asterisk/.from-custom.XXXXXX)"
+        {
+            printf '; Custom extensions for department %s\n' "$code"
+            printf "%s\n" "; Manually add extensions here; changes take effect after 'dialplan reload'."
+            printf '; Do not remove this file; it is included by generated from-%s context.\n' "$code"
+        } >"$temp"
+        chown root:asterisk "$temp"
+        chmod 0640 "$temp"
+        ln "$temp" "$path" 2>/dev/null || true
+        rm -f "$temp"
+    done < <(
+        grep -E '^#tryinclude "/etc/asterisk/from-[A-Za-z0-9_-]+_custom\.conf"$' \
+            "$SOURCE_DIR/extensions.conf" || true
+    )
+}
+
+if (( $# == 0 )); then
+    echo 'Uygulanacak yapılandırma belirtilmedi.' >&2
+    exit 2
+fi
+
+for name in "$@"; do
+    target="${TARGETS[$name]-}"
+    source="$SOURCE_DIR/$name"
+    if [[ -z "$target" || ! -f "$source" ]]; then
+        echo "Geçersiz yapılandırma: $name" >&2
+        exit 2
+    fi
+    source_hash="$(md5sum "$source" | awk '{print $1}')"
+    target_hash="$(test -f "$target" && md5sum "$target" | awk '{print $1}' || true)"
+    if [[ "$source_hash" != "$target_hash" ]]; then
+        changed_files+=" $name"
+        echo "__ASTERA_CHANGED__$name"
+    fi
+done
+
+provision_custom_extension_files
+
+if [[ -z "$changed_files" ]]; then
+    echo __ASTERA_NO_CHANGES__
+    exit 0
+fi
+
+for name in "$@"; do
+    if [[ " $changed_files " != *" $name "* ]]; then
+        continue
+    fi
+    target="${TARGETS[$name]}"
+    owner=asterisk
+    group=asterisk
+    if [[ "$name" == system.conf || "$name" == chan_dahdi_web.conf ]]; then
+        owner=root
+        group=root
+    fi
+    install -D -m 0644 -o "$owner" -g "$group" "$SOURCE_DIR/$name" "$target"
+done
+
+if [[ " $changed_files " == *" extensions.conf "* ]]; then
+    asterisk -rx 'dialplan reload'
+fi
+if [[ " $changed_files " == *" pjsip.conf "* \
+   || " $changed_files " == *" pjsip_endpoints.conf "* \
+   || " $changed_files " == *" pjsip_trunks.conf "* ]]; then
+    asterisk -rx 'pjsip reload'
+fi
+if [[ " $changed_files " == *" queues_web.conf "* ]]; then
+    asterisk -rx 'module reload app_queue.so'
+fi
+if [[ " $changed_files " == *" voicemail_web.conf "* ]]; then
+    asterisk -rx 'voicemail reload'
+fi
+if [[ " $changed_files " == *" confbridge_web.conf "* ]]; then
+    asterisk -rx 'module reload app_confbridge.so'
+fi
+if [[ " $changed_files " == *" res_parking_web.conf "* ]]; then
+    asterisk -rx 'module reload res_parking.so'
+fi
+if [[ " $changed_files " == *" musiconhold_web.conf "* ]]; then
+    asterisk -rx 'moh reload'
+fi
+if [[ " $changed_files " == *" features_web.conf "* ]]; then
+    asterisk -rx 'core reload'
+fi
+if [[ " $changed_files " == *" system.conf "* \
+   || " $changed_files " == *" chan_dahdi_web.conf "* ]]; then
+    if grep -q '^span=' /etc/dahdi/system.conf; then
+        command -v dahdi_cfg >/dev/null
+        modprobe dahdi
+        dahdi_cfg
+    fi
+    systemctl restart asterisk
+    for _ in $(seq 1 30); do
+        [[ -S /run/asterisk/asterisk.ctl ]] && exit 0
+        sleep 1
+    done
+    exit 1
+fi

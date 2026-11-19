@@ -93,7 +93,9 @@ install_dependencies() {
 }
 
 ensure_layout() {
-    install -d -m 0750 /etc/astera "$CACHE_DIR"
+    # /etc/astera is group-owned by the panel user; install -d would reset it to root.
+    [[ -d /etc/astera ]] || install -d -m 0750 /etc/astera
+    install -d -m 0750 "$CACHE_DIR"
     touch "$LOG_FILE"
     chmod 0640 "$LOG_FILE"
     if [[ ! -f "$CONFIG" ]]; then
@@ -228,7 +230,8 @@ apply_family_firewall() {
         -m limit --limit 12/min --limit-burst 20 -j LOG \
         --log-prefix "ASTERA-GEO-BLOCK${suffix} " --log-level 6
     "$command" -A "$chain" -m set --match-set "astera_geo_block${suffix}" src -j DROP
-    "$command" -A "$chain" -m set --match-set "astera_geo_allow${suffix}" src -j ACCEPT
+    # Allowed countries return to UFW; GeoIP may only narrow access, never widen it.
+    "$command" -A "$chain" -m set --match-set "astera_geo_allow${suffix}" src -j RETURN
     if [[ "$POLICY_MODE" == "allow_only" ]]; then
         "$command" -A "$chain" -m limit --limit 12/min --limit-burst 20 -j LOG \
             --log-prefix "ASTERA-GEO-DENY${suffix} " --log-level 6

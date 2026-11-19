@@ -13,7 +13,7 @@ try {
 <div class="toolbar">
     <p class="muted">
         <strong>Ring grupları</strong> birden fazla dahiliye eş zamanlı veya sırayla arama yapar.<br>
-        Yeni ring gruplarına 8600'den başlayan boş bir dahili otomatik atanır.<br>
+        Ring grup numarasını siz girersiniz; kimlik Tenant kalıcı kodu ve grup numarasından oluşur.<br>
         <strong>Ringall:</strong> Tüm üyeler aynı anda çalar. <strong>Hunt:</strong> Sırayla biri cevaplana kadar dener.<br>
         <strong>Arama onayı</strong>: Üye cevapladığında 1'e basarak onaylamalı (meşgulse atlar).<br>
         <strong>CID Öneki</strong>: Üye telefonunda arayan bilgisinin başına eklenir (ör: "Satış: Müşteri").
@@ -26,7 +26,7 @@ try {
             <tr>
                 <?php if ($showDept): ?><th>Firma</th><?php endif; ?>
                 <th>Grup</th>
-                <th>Dahili</th>
+                <th>Ring grup numarası</th>
                 <th>Strateji</th>
                 <th>Kayıt</th>
                 <th>Üyeler</th>

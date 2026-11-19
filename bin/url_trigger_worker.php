@@ -57,6 +57,9 @@ while (true) {
             $callId = (string) ($row['call_id'] ?? '');
             $extension = (string) ($row['extension'] ?? '');
             $direction = (string) ($row['direction'] ?? '');
+            if (url_trigger_blf_leg_should_skip($row)) {
+                continue;
+            }
             if (!url_trigger_caller_allowed($peer, $config)) {
                 continue;
             }

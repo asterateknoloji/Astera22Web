@@ -62,6 +62,15 @@ $showDept = current_dept_id() === null;
 <article class="card">
     <h2>Örnek</h2>
     <p><code>https://crm.example.com/musteri?telefon={caller}&amp;dahili={extension}</code></p>
+    <p class="muted">Giden arama (click-to-call):
+        <code>https://panel.example.com/click_to_call.php?ext=1001&amp;pin=PIN&amp;dial=905551112233</code>
+        Tek müşteri linki budur; dahilinin telefon türüne göre otomatik softphone, masaüstü veya WebRTC seçilir.
+        <code>webphone.php</code> yalnız WebRTC aboneleri için tarayıcı arayüzüdür; softphone veya masaüstü
+        dahililerde aynı <code>ext</code>/<code>pin</code>/<code>dial</code> isteği click-to-call’a yönlendirilir.
+        Softphone / masaüstü: dahili santrale kayıtlı olmalıdır; önce dahili çalar, cevaplayınca hedef aranır.
+        İsteğe bağlı: <code>mode=webrtc|softphone|desk_phone</code>, <code>format=json</code>.
+        PIN’i yalnızca güvenilir sayfalarda kullanın.
+    </p>
     <p class="muted">
         Sunucu modu URL’yi arka planda çağırır. WebPhone modu CRM sayfasını kullanıcının
         tarayıcısında açar; tarayıcı ilk kullanımda açılır pencere izni isteyebilir.

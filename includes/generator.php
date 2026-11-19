@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/feature_codes.php';
+require_once __DIR__ . '/extension_privacy.php';
+require_once __DIR__ . '/extension_recording.php';
 
 function ast_sanitize_id(string $value): string
 {
@@ -26,6 +28,55 @@ function ast_dial_pattern(string $value): string
         $pattern = '_' . $pattern;
     }
     return $pattern;
+}
+
+function department_custom_extensions_include(string $departmentCode): string
+{
+    $code = ast_sanitize_id($departmentCode);
+    if ($code === '') {
+        throw new InvalidArgumentException('Custom dialplan include requires a department code');
+    }
+    return '#tryinclude "/etc/asterisk/from-' . $code . '_custom.conf"';
+}
+
+function department_custom_extension_file_template(string $departmentCode): string
+{
+    $code = ast_sanitize_id($departmentCode);
+    if ($code === '') {
+        throw new InvalidArgumentException('Custom dialplan file requires a department code');
+    }
+
+    return "; Custom extensions for department {$code}\n"
+        . "; Manually add extensions here; changes take effect after 'dialplan reload'.\n"
+        . "; Do not remove this file; it is included by generated from-{$code} context.\n";
+}
+
+function department_provision_custom_extension_file_shell(string $departmentCode): string
+{
+    $code = ast_sanitize_id($departmentCode);
+    if ($code === '') {
+        return '';
+    }
+    $path = '/etc/asterisk/from-' . $code . '_custom.conf';
+    $content = department_custom_extension_file_template($code);
+
+    return 'if [ ! -e ' . escapeshellarg($path) . ' ]; then '
+        . 'custom_tmp=$(mktemp /etc/asterisk/.from-custom.XXXXXX); '
+        . 'printf %s ' . escapeshellarg(base64_encode($content))
+        . ' | base64 -d > "$custom_tmp"; '
+        . 'chown root:asterisk "$custom_tmp"; chmod 0640 "$custom_tmp"; '
+        . 'ln "$custom_tmp" ' . escapeshellarg($path) . ' 2>/dev/null || true; '
+        . 'rm -f "$custom_tmp"; fi';
+}
+
+function department_provision_custom_extension_file(string $departmentCode): array
+{
+    $script = department_provision_custom_extension_file_shell($departmentCode);
+    if ($script === '') {
+        return ['ok' => false, 'output' => 'Geçersiz firma kodu'];
+    }
+
+    return pbx_ssh($script);
 }
 
 function extension_is_dahdi(array $extension): bool
@@ -156,28 +207,97 @@ function generate_chan_dahdi_conf(): string
     return implode("\n", $lines) . "\n";
 }
 
-function generate_all_configs(): array
+function pbx_config_names_for_actions(array $actions): ?array
 {
-    $files = [
-        'pjsip.conf' => generate_pjsip_base(),
-        'pjsip_endpoints.conf' => generate_pjsip_endpoints(),
-        'pjsip_trunks.conf' => generate_pjsip_trunks(),
-        'extensions.conf' => generate_extensions(),
-        'queues_web.conf' => generate_queues(),
-        'voicemail_web.conf' => generate_voicemail(),
-        'confbridge_web.conf' => generate_confbridge(),
-        'res_parking_web.conf' => generate_parking(),
-        'musiconhold_web.conf' => generate_moh(),
-        'features_web.conf' => generate_features_conf(),
-        'http.conf' => generate_http_conf(),
-        'system.conf' => generate_dahdi_system_conf(),
-        'chan_dahdi_web.conf' => generate_chan_dahdi_conf(),
+    $targets = [];
+    foreach (array_values(array_unique(array_filter(array_map(
+        static fn($action): string => ast_sanitize_id((string) $action),
+        $actions
+    )))) as $action) {
+        $names = match (true) {
+            preg_match('/^extension_(?:save|delete|bulk_|copy_|import)/', $action) === 1,
+            $action === 'bulk_extensions' => [
+                'pjsip_endpoints.conf',
+                'extensions.conf',
+                'voicemail_web.conf',
+            ],
+            $action === 'webphone_pin' => [
+                'pjsip_endpoints.conf',
+                'voicemail_web.conf',
+            ],
+            preg_match('/^trunk_(?:save|delete|toggle)/', $action) === 1 => [
+                'pjsip_trunks.conf',
+                'extensions.conf',
+            ],
+            preg_match('/^(?:outbound|inbound)_/', $action) === 1 => [
+                'extensions.conf',
+            ],
+            preg_match('/^queue_/', $action) === 1 => [
+                'queues_web.conf',
+                'extensions.conf',
+                'musiconhold_web.conf',
+            ],
+            preg_match('/^ringgroup_/', $action) === 1 => [
+                'extensions.conf',
+                'musiconhold_web.conf',
+            ],
+            preg_match('/^(?:ivr|time|announcement|flow|disa|paging|speed|custom|custom_context)_/', $action) === 1 => [
+                'extensions.conf',
+            ],
+            preg_match('/^conference_/', $action) === 1 => [
+                'extensions.conf',
+            ],
+            preg_match('/^parking_/', $action) === 1 => [
+                'res_parking_web.conf',
+                'extensions.conf',
+            ],
+            preg_match('/^blacklist_/', $action) === 1 => [],
+            preg_match('/^feature_(?:codes|takeover)_/', $action) === 1 => [
+                'extensions.conf',
+            ],
+            preg_match('/^pri_span_/', $action) === 1 => [
+                'system.conf',
+                'chan_dahdi_web.conf',
+                'extensions.conf',
+            ],
+            preg_match('/^department_/', $action) === 1 => null,
+            default => null,
+        };
+        if ($names === null) {
+            return null;
+        }
+        foreach ($names as $name) {
+            $targets[$name] = true;
+        }
+    }
+    return $actions === [] ? null : array_keys($targets);
+}
+
+function generate_all_configs(?array $onlyNames = null): array
+{
+    $generators = [
+        'pjsip.conf' => static fn(): string => generate_pjsip_base(),
+        'pjsip_endpoints.conf' => static fn(): string => generate_pjsip_endpoints(),
+        'pjsip_trunks.conf' => static fn(): string => generate_pjsip_trunks(),
+        'extensions.conf' => static fn(): string => generate_extensions(),
+        'queues_web.conf' => static fn(): string => generate_queues(),
+        'voicemail_web.conf' => static fn(): string => generate_voicemail(),
+        'confbridge_web.conf' => static fn(): string => generate_confbridge(),
+        'res_parking_web.conf' => static fn(): string => generate_parking(),
+        'musiconhold_web.conf' => static fn(): string => generate_moh(),
+        'features_web.conf' => static fn(): string => generate_features_conf(),
+        'http.conf' => static fn(): string => generate_http_conf(),
+        'system.conf' => static fn(): string => generate_dahdi_system_conf(),
+        'chan_dahdi_web.conf' => static fn(): string => generate_chan_dahdi_conf(),
     ];
 
+    $selected = $onlyNames === null
+        ? array_keys($generators)
+        : array_values(array_intersect(array_keys($generators), $onlyNames));
     $paths = [];
-    foreach ($files as $name => $body) {
+    foreach ($selected as $name) {
         $path = GEN_PATH . DIRECTORY_SEPARATOR . $name;
-        file_put_contents($path, $body);
+        file_put_contents($path, $generators[$name]());
         $paths[$path] = $name === 'system.conf'
             ? '/etc/dahdi/system.conf'
             : '/etc/asterisk/' . $name;
@@ -185,7 +305,7 @@ function generate_all_configs(): array
     return $paths;
 }
 
-function apply_to_pbx(bool $force = false): array
+function apply_to_pbx(bool $force = false, array $requestedActions = []): array
 {
     if (!$force) {
         if (!store_request_has_changes()) {
@@ -220,12 +340,21 @@ function apply_to_pbx(bool $force = false): array
             }
         }
     }
-    $paths = generate_all_configs();
+    foreach ($requestedActions as $requestedAction) {
+        $requestedAction = ast_sanitize_id((string) $requestedAction);
+        if ($requestedAction !== '') {
+            $pendingActions[$requestedAction] = true;
+        }
+    }
+    $configNames = pbx_config_names_for_actions(array_keys($pendingActions));
+    $paths = generate_all_configs($configNames);
     $dirs = [];
+    $customExtensionFiles = [];
     foreach (departments() as $dept) {
         $code = dept_code_of((string) $dept['id']);
         if ($code !== '') {
             $dirs[] = '/var/spool/asterisk/monitor/' . $code;
+            $customExtensionFiles[] = department_provision_custom_extension_file_shell($code);
         }
     }
     $prep = [
@@ -241,9 +370,13 @@ function apply_to_pbx(bool $force = false): array
         'mkdir -p /etc/asterisk/keys /root/asterisk-web-backup',
         'test -f /root/asterisk-web-backup/http.conf || cp /etc/asterisk/http.conf /root/asterisk-web-backup/http.conf',
         'if [ ! -f /etc/asterisk/keys/asterisk.crt ]; then openssl req -x509 -nodes -days 3650 -newkey rsa:2048 -keyout /etc/asterisk/keys/asterisk.key -out /etc/asterisk/keys/asterisk.crt -subj "/CN=' . PBX_HOST . '"; cat /etc/asterisk/keys/asterisk.crt /etc/asterisk/keys/asterisk.key > /etc/asterisk/keys/asterisk.pem; chown asterisk:asterisk /etc/asterisk/keys/asterisk.crt /etc/asterisk/keys/asterisk.key /etc/asterisk/keys/asterisk.pem; chmod 640 /etc/asterisk/keys/asterisk.key /etc/asterisk/keys/asterisk.pem; fi',
-        "grep -q '^icesupport' /etc/asterisk/rtp.conf || echo 'icesupport=yes' >> /etc/asterisk/rtp.conf",
+        "if grep -Eq '^[[:space:]]*\\[general\\][[:space:]]*$' /etc/asterisk/rtp.conf; then "
+            . "sed -i -E '/^[[:space:]]*icesupport[[:space:]]*=/d' /etc/asterisk/rtp.conf; "
+            . "sed -i '/^[[:space:]]*\\[general\\][[:space:]]*$/a icesupport=yes' /etc/asterisk/rtp.conf; "
+            . "else printf '\\n[general]\\nicesupport=yes\\n' >> /etc/asterisk/rtp.conf; fi",
         'install -d -o asterisk -g asterisk /var/lib/asterisk/sounds/custom',
     ];
+    array_push($prep, ...$customExtensionFiles);
     if ($dirs) {
         $prep[] = 'install -d -o asterisk -g asterisk '
             . implode(' ', $dirs);
@@ -266,11 +399,11 @@ function apply_to_pbx(bool $force = false): array
             . implode(' ', $soundDirs);
     }
     $prep[] = "ss -lnt | grep -q ':8088' || systemctl restart asterisk";
-    $apply = pbx_apply_files($paths, $prep);
+    $apply = pbx_apply_files($paths, $prep, $configNames !== null);
     $changedFiles = array_values((array) ($apply['changed'] ?? []));
-    $pjsipChanged = array_intersect(
+    $trunkConfigChanged = array_intersect(
         $changedFiles,
-        ['pjsip.conf', 'pjsip_endpoints.conf', 'pjsip_trunks.conf']
+        ['pjsip.conf', 'pjsip_trunks.conf']
     ) !== [];
     $enabledRegistrations = [];
     foreach (store_read('trunks') as $trunk) {
@@ -279,7 +412,7 @@ function apply_to_pbx(bool $force = false): array
         }
     }
     $enabledRegistrations = array_values(array_filter($enabledRegistrations));
-    if ($pjsipChanged && $enabledRegistrations) {
+    if ($trunkConfigChanged && $enabledRegistrations) {
         $runtimeHealthy = true;
         foreach ($enabledRegistrations as $id) {
             $endpointStatus = pbx_cli('pjsip show endpoint ' . $id);
@@ -346,11 +479,25 @@ function apply_to_pbx(bool $force = false): array
     }
     $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'REC'];
     $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECFMT'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECINEXT'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECPOUTEXT'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECININT'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECPOUTINT'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECONDEM'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'RECPRI'];
+    $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'INTEXT'];
     $databaseOperations[] = ['action' => 'delete_tree', 'family' => 'OUTBOUND'];
     array_push(
         $databaseFallback,
         "asterisk -rx 'database deltree REC'",
         "asterisk -rx 'database deltree RECFMT'",
+        "asterisk -rx 'database deltree RECINEXT'",
+        "asterisk -rx 'database deltree RECPOUTEXT'",
+        "asterisk -rx 'database deltree RECININT'",
+        "asterisk -rx 'database deltree RECPOUTINT'",
+        "asterisk -rx 'database deltree RECONDEM'",
+        "asterisk -rx 'database deltree RECPRI'",
+        "asterisk -rx 'database deltree INTEXT'",
         "asterisk -rx 'database deltree OUTBOUND'",
     );
     $outboundRoutesByDept = [];
@@ -368,9 +515,12 @@ function apply_to_pbx(bool $force = false): array
             continue;
         }
         $dept = dept_by_id($deptId) ?? [];
-        $enabled = array_key_exists('record', $extension)
-            ? !empty($extension['record'])
-            : !empty($dept['record']);
+        $policies = extension_recording_policies($extension, $dept);
+        $legacyEnabled = extension_recording_legacy_record($policies, $extension, $dept);
+        $enabled = extension_recording_outbound_ast_flag(
+            (string) $policies['record_outbound_external'],
+            $legacyEnabled
+        ) === '1';
         $format = strtolower((string) ($extension['record_format'] ?? 'wav'));
         if (!in_array($format, ['wav', 'gsm', 'ulaw'], true)) {
             $format = 'wav';
@@ -382,6 +532,45 @@ function apply_to_pbx(bool $force = false): array
             'key' => $exten,
             'value' => $enabled ? '1' : '0',
         ];
+        $policyMap = [
+            'RECINEXT' => 'record_inbound_external',
+            'RECPOUTEXT' => 'record_outbound_external',
+            'RECININT' => 'record_inbound_internal',
+            'RECPOUTINT' => 'record_outbound_internal',
+        ];
+        foreach ($policyMap as $family => $field) {
+            $databaseOperations[] = [
+                'action' => 'put',
+                'family' => "{$family}/{$code}",
+                'key' => $exten,
+                'value' => extension_recording_policy_ast((string) $policies[$field]),
+            ];
+            $databaseFallback[] = "asterisk -rx 'database put {$family}/{$code} {$exten} "
+                . extension_recording_policy_ast((string) $policies[$field]) . "'";
+        }
+        $databaseOperations[] = [
+            'action' => 'put',
+            'family' => "RECONDEM/{$code}",
+            'key' => $exten,
+            'value' => !empty($policies['record_on_demand']) ? '1' : '0',
+        ];
+        $databaseOperations[] = [
+            'action' => 'put',
+            'family' => "RECPRI/{$code}",
+            'key' => $exten,
+            'value' => (string) extension_recording_priority($extension),
+        ];
+        $databaseOperations[] = [
+            'action' => 'put',
+            'family' => "INTEXT/{$code}",
+            'key' => $exten,
+            'value' => '1',
+        ];
+        $databaseFallback[] = "asterisk -rx 'database put RECONDEM/{$code} {$exten} "
+            . (!empty($policies['record_on_demand']) ? '1' : '0') . "'";
+        $databaseFallback[] = "asterisk -rx 'database put RECPRI/{$code} {$exten} "
+            . (string) extension_recording_priority($extension) . "'";
+        $databaseFallback[] = "asterisk -rx 'database put INTEXT/{$code} {$exten} 1'";
         $databaseOperations[] = [
             'action' => 'put',
             'family' => "RECFMT/{$code}",
@@ -459,7 +648,7 @@ function apply_trunk_toggle_to_pbx(array $trunk): array
         throw new RuntimeException('Trunk yapılandırma dosyası üretilemedi.');
     }
 
-    $apply = pbx_apply_files($trunkConfig);
+    $apply = pbx_apply_files($trunkConfig, [], true);
     if (empty($apply['ok'])) {
         return $apply;
     }
@@ -618,6 +807,13 @@ function generate_pjsip_endpoints(): string
         }
         $lang = ast_sanitize_id((string) ($ext['language'] ?? 'tr')) ?: 'tr';
         $webrtc = !empty($ext['webrtc']);
+        $privacy = extension_identity_privacy($ext);
+        $privacyLines = $privacy['mask_incoming_number']
+            ? "set_var=ASTERA_HIDE_INCOMING_IDENTITY=1\n"
+            : '';
+        if ($privacy['mask_outgoing_number']) {
+            $privacyLines .= "send_connected_line=no\n";
+        }
         $qualify = max(0, (int) ($ext['qualify'] ?? 60));
         $pickupGroups = extension_pickup_groups($ext['pickup_groups'] ?? [1]);
         if (!$pickupGroups) {
@@ -672,7 +868,7 @@ dtmf_mode={$dtmf}
 language={$lang}
 {$transportLine}named_call_group={$namedPickupGroups}
 named_pickup_group={$namedPickupGroups}
-{$mail}{$allow}
+{$privacyLines}{$mail}{$allow}
 
 CONF;
     }
@@ -1080,7 +1276,7 @@ function generate_extensions(): string
         $subBody .= " same => n,GotoIf(\$[\${DB_EXISTS(BL/{$code}/\${CALLERID(num)})}]?deny)\n";
         $recordDefault = $record ? '1' : '0';
         $subBody .= " same => n,Set(ASTERA_RECORD_ENABLED=\${IF(\$[\"\${ASTERA_RECORD_ENABLED}\" = \"\"]?{$recordDefault}:\${ASTERA_RECORD_ENABLED})})\n";
-        $subBody .= " same => n,GotoIf(\$[\"\${ASTERA_RECORD_ENABLED}\" != \"1\"]?recorddone)\n";
+        $subBody .= extension_recording_on_demand_guard_dialplan($code);
         $subBody .= " same => n,GotoIf(\$[\"\${ASTERA_SKIP_RECORD}\" = \"1\"]?recorddone)\n";
         $subBody .= " same => n,Set(ASTERA_RECORD_DIRECTION=\${IF(\$[\"\${ASTERA_RECORD_DIRECTION}\" = \"\"]?dahili:\${ASTERA_RECORD_DIRECTION})})\n";
         $subBody .= " same => n,Set(ASTERA_RECORD_TYPE=\${IF(\$[\"\${ASTERA_RECORD_TYPE}\" = \"\"]?dahili:\${ASTERA_RECORD_TYPE})})\n";
@@ -1150,6 +1346,7 @@ function generate_extensions(): string
             }
             $extensionRecordDefault = $extensionRecord ? '1' : '0';
             $internal .= " same => n,Set(ASTERA_RECORD_ENABLED=\${IF(\$[\"\${ASTERA_INBOUND_RECORD}\" = \"\"]?{$extensionRecordDefault}:\${ASTERA_INBOUND_RECORD})})\n";
+            $internal .= extension_recording_policy_dialplan($code, $num, $code . '_' . $num);
             $internal .= " same => n,Set(ASTERA_RECORD_FORMAT={$extensionRecordFormat})\n";
             $internal .= " same => n,Set(ASTERA_RECORD_DIRECTION=\${IF(\$[\"\${ASTERA_RECORD_DIRECTION}\" = \"\"]?dahili:\${ASTERA_RECORD_DIRECTION})})\n";
             $internal .= " same => n,Set(ASTERA_RECORD_TYPE=dahili)\n";
@@ -1616,6 +1813,7 @@ function generate_extensions(): string
                 $outbound .= "exten => {$extensionPattern},1,Set(ASTERA_OUTBOUND_AUTH_EXT=\${IF(\$[\"\${ASTERA_FALLBACK_FROM}\" != \"\"]?\${ASTERA_FALLBACK_FROM}:\${CALLERID(num)})})\n";
             }
             $outbound .= " same => n,GotoIf(\$[\"\${ASTERA_GROUP_EXTERNAL}\"=\"1\"]?outbound_allowed)\n";
+            $outbound .= " same => n,GotoIf(\$[\"\${ASTERA_INTERNAL_TRUNK}\"=\"1\"]?outbound_allowed)\n";
             $outbound .= " same => n,GotoIf(\$[\"\${DB(OUTBOUND/{$code}/\${ASTERA_OUTBOUND_AUTH_EXT}/{$routeId})}\" = \"1\"]?outbound_allowed)\n";
             $outbound .= " same => n,__ASTERA_NEXT_OUTBOUND_ROUTE__\n";
             $outbound .= " same => n(outbound_allowed),{$licenseGuard}";
@@ -1631,8 +1829,9 @@ function generate_extensions(): string
             $outbound .= " same => n,Set(ASTERA_RECORD_TYPE=disarama)\n";
             $outbound .= " same => n,Set(ASTERA_RECORD_INTERNAL=\${IF(\$[\"\${ASTERA_FALLBACK_FROM}\" != \"\"]?\${ASTERA_FALLBACK_FROM}:\${CALLERID(num)})})\n";
             $outbound .= " same => n,Set(ASTERA_RECORD_EXTERNAL=\${OUTNUM})\n";
-            $outbound .= " same => n,Set(ASTERA_RECORD_ENABLED=\${DB(REC/{$code}/\${CALLERID(num)})})\n";
-            $outbound .= " same => n,Set(ASTERA_RECORD_FORMAT=\${DB(RECFMT/{$code}/\${CALLERID(num)})})\n";
+            $outbound .= " same => n,Set(ASTERA_RECORD_ENABLED=\${DB(REC/{$code}/\${ASTERA_OUTBOUND_AUTH_EXT})})\n";
+            $outbound .= extension_recording_outbound_policy_dialplan($code, $routeId);
+            $outbound .= " same => n,Set(ASTERA_RECORD_FORMAT=\${DB(RECFMT/{$code}/\${ASTERA_OUTBOUND_AUTH_EXT})})\n";
             $outbound .= " same => n,Gosub({$sub},s,1)\n";
             if ($takeoverEnabled) {
                 $outbound .= " same => n,ExecIf(\$[\"\${ASTERA_TAKEOVER_ACTIVE}\"=\"1\"]?Set(CDR(userfield)={$code}|TAKEOVER|\${ASTERA_TAKEOVER_SOURCE}|\${ASTERA_TAKEOVER_TARGET}))\n";
@@ -1842,6 +2041,7 @@ function generate_extensions(): string
             if ($pause > 0) {
                 $inbound .= " same => n,Wait({$pause})\n";
             }
+            $inbound .= " same => n,Set(ASTERA_RECORD_DIRECTION=\${IF(\$[\"\${ASTERA_RECORD_DIRECTION}\" = \"\"]?gelen:\${ASTERA_RECORD_DIRECTION})})\n";
             $inbound .= dest_goto($id, $destType, $dest, $int);
             $inbound .= " same => n(license_limit),Playback(ss-noservice)\n";
             $inbound .= " same => n,Hangup()\n";
@@ -1861,6 +2061,7 @@ function generate_extensions(): string
 
         $standardFeatureDialplan = generate_standard_feature_dialplan($id, $code, $int);
         $featExtra = generate_feat_extras($id, $code, $int, $outC, $parkExt);
+        $customExtensionsInclude = department_custom_extensions_include($code);
 
         $blocks[] = <<<CONF
 ;========== firma {$code} — diğer firmalara include YOK ==========
@@ -1868,8 +2069,12 @@ function generate_extensions(): string
 {$subBody}
 {$takeoverDialplan['context']}
 [{$trunkInbound}]
-exten => _.,1,{$licenseGuard} same => n,GotoIf($["\${ASTERA_LICENSE_BLOCKED}"="1"]?license_limit)
- same => n,Goto({$from},\${EXTEN},1)
+exten => _.,1,Set(__ASTERA_INTERNAL_TRUNK=1)
+ same => n,{$licenseGuard} same => n,GotoIf($["\${ASTERA_LICENSE_BLOCKED}"="1"]?license_limit)
+ same => n,Set(ASTERA_TRUNK_EXTEN=\${FILTER(0-9*#,\${EXTEN})})
+ same => n,GotoIf($["\${ASTERA_TRUNK_EXTEN}"=""]?invalid_extension)
+ same => n,Goto({$from},\${ASTERA_TRUNK_EXTEN},1)
+ same => n(invalid_extension),Hangup()
  same => n(license_limit),Playback(ss-noservice)
  same => n,Hangup()
 
@@ -1878,6 +2083,8 @@ include => {$int}
 include => {$outC}
 include => {$feat}
 include => {$parkedCtx}
+#tryinclude astera-ivr-routes/dept_{$code}.conf
+{$customExtensionsInclude}
 
 [{$int}]
 {$internal}
@@ -1939,6 +2146,8 @@ writeprotect=no
 clearglobalvars=no
 
 [globals]
+
+#tryinclude astera-ivr-published/*.conf
 
 {$body}
 CONF;
@@ -2039,6 +2248,9 @@ function generate_queues(): string
             $channel = $extension && extension_is_dahdi($extension)
                 ? 'Local/' . $normalizedMember . '@int-' . dept_code_of($dept) . '/n'
                 : member_channel($dept, $member);
+            if ($channel === '' && preg_match('/^[0-9]{2,20}$/D', $normalizedMember) === 1) {
+                $channel = 'Local/' . $normalizedMember . '@from-' . dept_code_of($dept) . '/n';
+            }
             if ($channel !== '') {
                 $penalty = (int) ($memberPenalties[$member] ?? 1);
                 $out .= "member => {$channel},{$penalty}\n";

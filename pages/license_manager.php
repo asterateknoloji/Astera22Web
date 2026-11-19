@@ -14,6 +14,7 @@ try {
 $issuerFeatureLabels = [
     'subscribers.extensions' => 'Dahili aboneler',
     'concurrent.external_calls' => 'Eşzamanlı harici çağrı',
+    'panel.users' => 'Panel kullanıcıları',
     'callcenter.queues' => 'Çağrı merkezi kuyrukları',
     'callcenter.ringgroups' => 'Ring grupları',
     'callcenter.agents' => 'Çağrı merkezi agent',

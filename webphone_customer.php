@@ -30,6 +30,10 @@ if (!$extension || empty($extension['webrtc'])) {
     json_out(['ok' => false, 'error' => 'WebPhone erişimi kapalı'], 401);
 }
 $dept = ast_sanitize_id((string) ($extension['dept'] ?? ''));
+$privacy = extension_identity_privacy($extension);
+if ($privacy['mask_incoming_number']) {
+    json_out(['ok' => true, 'customer' => null, 'identity_masked' => true]);
+}
 $phone = crm_normalize_phone(substr((string) ($_GET['phone'] ?? ''), 0, 32));
 if ($dept === '' || strlen($phone) < 7 || strlen($phone) > 15) {
     json_out(['ok' => true, 'customer' => null]);

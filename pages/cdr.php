@@ -1,5 +1,6 @@
 <?php
 require_once __DIR__ . '/../includes/report_period.php';
+require_once __DIR__ . '/../includes/report_schedule_ui.php';
 $filterKeys = ['date_from', 'date_to', 'src', 'dst', 'internal', 'disposition', 'uniqueid'];
 $hasSubmittedFilters = false;
 foreach ($filterKeys as $filterKey) {
@@ -20,12 +21,13 @@ $filters = array_merge(report_period_filters($_GET), [
 $deptId = current_dept_id();
 $rows = pbx_cdr($hasSubmittedFilters ? 0 : 50, $deptId, $hasSubmittedFilters ? $filters : []);
 $totalRows = $hasSubmittedFilters ? count($rows) : null;
+$canListenRecordings = panel_user_can_listen_recordings();
 $rowsWithoutRecordingFile = array_values(array_filter(
     $rows,
     static fn(array $row): bool => trim((string) ($row['recordingfile'] ?? '')) === ''
 ));
 $recordings = array_values(array_filter(
-    $rowsWithoutRecordingFile ? pbx_recordings($deptId, 200, $rowsWithoutRecordingFile) : [],
+    $canListenRecordings && $rowsWithoutRecordingFile ? pbx_recordings($deptId, 200, $rowsWithoutRecordingFile) : [],
     static fn($recording) => empty($recording['empty'])
 ));
 $recordingFor = static function (array $cdr) use ($recordings, $deptId): ?array {
@@ -205,7 +207,8 @@ $reportDuration = max(
         <?php endif; ?>
         · Hazırlama: <?= e(number_format($reportDuration, 3, ',', '.')) ?> sn.
     </p>
-    <div class="toolbar">
+    <div class="toolbar-actions">
+        <?php render_report_email_task_button('cdr', 'Çağrı listesi e-postası'); ?>
         <a class="btn sm" href="cdr_export.php?<?= e(http_build_query(array_merge($filters, ['format' => 'excel']))) ?>">Excel'e aktar</a>
         <a class="btn sm" href="cdr_export.php?<?= e(http_build_query(array_merge($filters, ['format' => 'pdf']))) ?>">PDF'e aktar</a>
         <button class="btn sm" type="button" onclick="location.reload()">Yenile</button>
@@ -233,26 +236,21 @@ $reportDuration = max(
         </div>
     </form>
 </article>
-<article class="card flush">
+<article class="card flush cdr-table-card">
     <table>
         <thead>
             <tr>
-                <th>Firma</th>
-                <th>Başlangıç</th>
-                <th>Kaynak</th>
-                <th>Arayan dahili</th>
-                <th>Hedef</th>
-                <th>Trunk</th>
-                <th>Süre</th>
-                <th>Durum</th>
-                <th>Açıklama</th>
-                <th>Cevaplayan</th>
+                <th>Başlangıç / Firma</th>
+                <th>Arayan</th>
+                <th>Hedef / Trunk</th>
+                <th>Süre / Durum</th>
                 <th>Ses kaydı</th>
+                <th>Açıklama / Cevaplayan</th>
             </tr>
         </thead>
         <tbody>
         <?php foreach ($rows as $row): ?>
-            <?php $recording = $recordingFor($row); ?>
+            <?php $recording = $canListenRecordings ? $recordingFor($row) : null; ?>
             <?php $description = $cdrDescription($row); ?>
             <?php $trunkLabels = pbx_cdr_trunk_labels($row, current_dept_id()); ?>
             <?php
@@ -261,51 +259,52 @@ $reportDuration = max(
             $callerEndpoint = (string) ($callerInfo['endpoint'] ?? '');
             ?>
             <tr>
-                <td><?= e($row['accountcode'] ?: $row['userfield'] ?: '—') ?></td>
-                <td class="num nowrap"><?= e($row['start']) ?></td>
-                <td class="num nowrap"><?= e($row['src']) ?></td>
                 <td>
+                    <span class="num nowrap"><?= e($row['start']) ?></span>
+                    <small>Firma: <?= e($row['accountcode'] ?: $row['userfield'] ?: '—') ?></small>
+                </td>
+                <td>
+                    <span class="num nowrap"><?= e($row['src']) ?></span>
                     <?php if ($callerExtension): ?>
-                        <?= e(trim((string) ($callerExtension['exten'] ?? '') . ' ' . (string) ($callerExtension['name'] ?? ''))) ?>
-                        <br><small><code><?= e($callerEndpoint) ?></code></small>
+                        <small><?= e(trim((string) ($callerExtension['exten'] ?? '') . ' ' . (string) ($callerExtension['name'] ?? ''))) ?>
+                        · <code><?= e($callerEndpoint) ?></code></small>
+                    <?php else: ?>
+                        <small class="muted">Dahili değil</small>
+                    <?php endif; ?>
+                </td>
+                <td>
+                    <span class="num nowrap"><?= e($row['dst']) ?></span>
+                    <small><?= $trunkLabels ? implode(' · ', array_map('e', $trunkLabels)) : 'Trunk: —' ?></small>
+                </td>
+                <td>
+                    <span class="nowrap"><?= e($row['billsec']) ?> sn</span>
+                    <small><span class="pill <?= $row['disposition'] === 'ANSWERED' ? 'ok' : 'dim' ?>"><?= e(pbx_disposition_label((string) ($row['disposition'] ?? ''))) ?></span></small>
+                </td>
+                <td class="cdr-recording-cell">
+                    <?php if ($recording): ?>
+                        <audio controls preload="none" src="play.php?dept=<?= e($recording['dept']) ?>&f=<?= e($recording['relative_path'] ?? $recording['file']) ?>"></audio>
+                        <small title="<?= e($recording['relative_path'] ?? $recording['file']) ?>"><code><?= e($recording['file']) ?></code></small>
                     <?php else: ?>
                         <span class="muted">—</span>
                     <?php endif; ?>
                 </td>
-                <td class="num nowrap"><?= e($row['dst']) ?></td>
-                <td>
-                    <?= $trunkLabels ? implode('<br>', array_map('e', $trunkLabels)) : '—' ?>
-                </td>
-                <td class="nowrap"><?= e($row['billsec']) ?> sn</td>
-                <td><span class="pill <?= $row['disposition'] === 'ANSWERED' ? 'ok' : 'dim' ?>"><?= e($row['disposition']) ?></span></td>
                 <td>
                     <?php if ($description !== ''): ?>
                         <span class="pill <?= str_contains((string) ($row['userfield'] ?? ''), '|CID|') ? 'dim' : 'bad' ?>"><?= e($description) ?></span>
-                    <?php else: ?>
-                        <span class="muted">—</span>
                     <?php endif; ?>
-                </td>
-                <td>
                     <?php if ($recording && !empty($recording['answered_by'])): ?>
-                        <?= e($recording['answered_by']) ?>
-                        <br><small><code><?= e($recording['answered_by_endpoint']) ?></code></small>
-                    <?php else: ?>
-                        <span class="muted">—</span>
-                    <?php endif; ?>
-                </td>
-                <td>
-                    <?php if ($recording): ?>
-                        <audio controls preload="none" src="play.php?dept=<?= e($recording['dept']) ?>&f=<?= e($recording['relative_path'] ?? $recording['file']) ?>"></audio>
-                        <small><code><?= e($recording['relative_path'] ?? $recording['file']) ?></code></small>
-                    <?php else: ?>
+                        <small>Cevaplayan: <?= e($recording['answered_by']) ?>
+                        · <code><?= e($recording['answered_by_endpoint']) ?></code></small>
+                    <?php elseif ($description === ''): ?>
                         <span class="muted">—</span>
                     <?php endif; ?>
                 </td>
             </tr>
         <?php endforeach; ?>
         <?php if (!$rows): ?>
-            <tr><td colspan="11" class="muted">Kayıt yok veya CDR okunamadı.</td></tr>
+            <tr><td colspan="6" class="muted">Kayıt yok veya CDR okunamadı.</td></tr>
         <?php endif; ?>
         </tbody>
     </table>
 </article>
+<?php render_report_email_task_assets(); ?>

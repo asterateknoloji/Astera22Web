@@ -417,136 +417,34 @@ function callcenter_audit_request(array $identity): void
 
 function callcenter_ami_action(array $fields): array
 {
-    $socket = @fsockopen(PBX_HOST, AMI_PORT, $errorNumber, $errorMessage, 2.0);
-    if (!is_resource($socket)) {
-        throw new RuntimeException('AMI bağlantısı kurulamadı');
+    $result = ami_request($fields, 0.0, 10.0);
+    $response = $result['response'];
+    if ($response === null) {
+        throw new RuntimeException($result['error'] !== '' ? $result['error'] : 'AMI bağlantısı kurulamadı');
     }
-    stream_set_timeout($socket, 3);
-    fgets($socket);
-    $readMessage = static function ($stream): array {
-        $message = [];
-        while (!feof($stream)) {
-            $line = fgets($stream);
-            if ($line === false) {
-                break;
-            }
-            $line = rtrim($line, "\r\n");
-            if ($line === '') {
-                if ($message) {
-                    break;
-                }
-                continue;
-            }
-            if (str_contains($line, ':')) {
-                [$key, $value] = explode(':', $line, 2);
-                $message[strtolower(trim($key))] = trim($value);
-            }
-        }
-        return $message;
-    };
-    try {
-        fwrite($socket, "Action: Login\r\nUsername: " . AMI_USER
-            . "\r\nSecret: " . AMI_SECRET . "\r\nEvents: off\r\n\r\n");
-        $login = $readMessage($socket);
-        if (strtolower((string) ($login['response'] ?? '')) !== 'success') {
-            throw new RuntimeException('AMI kimlik doğrulaması başarısız');
-        }
-        $payload = '';
-        foreach ($fields as $name => $value) {
-            $cleanName = preg_replace('/[^A-Za-z0-9_-]/', '', (string) $name) ?? '';
-            $cleanValue = str_replace(["\r", "\n"], '', (string) $value);
-            if ($cleanName !== '') {
-                $payload .= $cleanName . ': ' . $cleanValue . "\r\n";
-            }
-        }
-        fwrite($socket, $payload . "\r\n");
-        $response = $readMessage($socket);
-        if (strtolower((string) ($response['response'] ?? '')) !== 'success') {
-            throw new RuntimeException(
-                trim((string) ($response['message'] ?? 'AMI işlemi başarısız'))
-            );
-        }
-        return $response;
-    } finally {
-        @fwrite($socket, "Action: Logoff\r\n\r\n");
-        $readMessage($socket);
-        fclose($socket);
+    if (strtolower((string) ($response['response'] ?? '')) !== 'success') {
+        throw new RuntimeException(
+            trim((string) ($response['message'] ?? 'AMI işlemi başarısız'))
+        );
     }
+    return $response;
 }
 
 /**
- * Collect QueueStatus and CoreShowChannels over one authenticated AMI socket.
- * The result is filtered by the caller; no AMI identifiers are exposed to the browser.
+ * QueueStatus and CoreShowChannels from the AMI service cache (single shared
+ * AMI session). The result is filtered by the caller; no AMI identifiers are
+ * exposed to the browser.
  */
 function callcenter_ami_snapshot(): array
 {
-    $socket = @fsockopen(PBX_HOST, AMI_PORT, $errorNumber, $errorMessage, 2.0);
-    if (!is_resource($socket)) {
-        throw new RuntimeException('AMI bağlantısı kurulamadı');
+    $live = ami_live_views(['queues', 'channels']);
+    if (!$live['ok']) {
+        throw new RuntimeException('Canlı santral verisi geçici olarak alınamıyor');
     }
-    stream_set_timeout($socket, 4);
-    $readMessage = static function ($stream): ?array {
-        $message = [];
-        while (!feof($stream)) {
-            $line = fgets($stream);
-            if ($line === false) {
-                return $message ?: null;
-            }
-            $line = rtrim($line, "\r\n");
-            if ($line === '') {
-                return $message ?: null;
-            }
-            if (str_contains($line, ':')) {
-                [$key, $value] = explode(':', $line, 2);
-                $message[strtolower(trim($key))] = trim($value);
-            }
-        }
-        return $message ?: null;
-    };
-    try {
-        fgets($socket); // AMI banner is a single line without a message terminator.
-        fwrite($socket, "Action: Login\r\nUsername: " . AMI_USER
-            . "\r\nSecret: " . AMI_SECRET . "\r\nEvents: off\r\n\r\n");
-        $login = $readMessage($socket);
-        if (strtolower((string) ($login['response'] ?? '')) !== 'success') {
-            throw new RuntimeException('AMI kimlik doğrulaması başarısız');
-        }
-        $collect = static function (
-            $stream,
-            callable $reader,
-            string $action,
-            string $completeEvent
-        ): array {
-            $id = 'astera-agent-' . bin2hex(random_bytes(6));
-            fwrite($stream, "Action: {$action}\r\nActionID: {$id}\r\n\r\n");
-            $events = [];
-            while (!feof($stream)) {
-                $message = $reader($stream);
-                if ($message === null) {
-                    break;
-                }
-                if (strtolower((string) ($message['response'] ?? '')) === 'error') {
-                    throw new RuntimeException((string) ($message['message'] ?? 'AMI sorgusu başarısız'));
-                }
-                $event = strtolower((string) ($message['event'] ?? ''));
-                if ($event !== '') {
-                    $events[] = $message;
-                }
-                if ($event === strtolower($completeEvent)) {
-                    break;
-                }
-            }
-            return $events;
-        };
-        return [
-            'queue_events' => $collect($socket, $readMessage, 'QueueStatus', 'QueueStatusComplete'),
-            'channel_events' => $collect($socket, $readMessage, 'CoreShowChannels', 'CoreShowChannelsComplete'),
-        ];
-    } finally {
-        @fwrite($socket, "Action: Logoff\r\n\r\n");
-        $readMessage($socket);
-        fclose($socket);
-    }
+    return [
+        'queue_events' => (array) $live['views']['queues']['events'],
+        'channel_events' => (array) $live['views']['channels']['events'],
+    ];
 }
 
 function callcenter_agent_endpoint(string $deptId, string $extension): string
@@ -1046,7 +944,7 @@ function callcenter_agent_live_state(
         return ['extension' => $extension,
             'state' => $reachable ? 'available' : ($memberSeen ? 'offline' : 'unknown'),
             'label' => $reachable ? 'Müsait' : ($memberSeen ? 'Çevrimdışı' : 'Bilinmiyor'),
-            'peer' => '', 'call_age' => 0];
+            'peer' => '', 'direction' => '', 'call_age' => 0];
     }
     $channel = $owned[0];
     $state = strtolower((string) ($channel['channelstatedesc'] ?? ''));
@@ -1074,8 +972,11 @@ function callcenter_agent_live_state(
     if (preg_match('/^(\d+):(\d{2}):(\d{2})$/', $duration, $match)) {
         $seconds = (int) $match[1] * 3600 + (int) $match[2] * 60 + (int) $match[3];
     }
+    $caller = trim((string) ($channel['calleridnum'] ?? ''));
+    $direction = in_array($caller, $ownNumbers, true) ? 'outgoing' : 'incoming';
     return ['extension' => $extension, 'state' => $talking ? 'talking' : 'ringing',
-        'label' => $talking ? 'Görüşmede' : 'Çalıyor', 'peer' => $peer, 'call_age' => $seconds];
+        'label' => $talking ? 'Görüşmede' : 'Çalıyor', 'peer' => $peer,
+        'direction' => $direction, 'call_age' => $seconds];
 }
 
 function callcenter_owned_channels(string $endpoint, array $channelEvents): array
@@ -1243,15 +1144,15 @@ function callcenter_phone_action(array $identity, string $action, string $target
         if ($owned) {
             throw new RuntimeException('Dahilinizde zaten etkin bir çağrı var');
         }
-        callcenter_ami_action([
-            'Action' => 'Originate',
-            'Channel' => 'PJSIP/' . $endpoint,
-            'Context' => 'from-' . dept_code_of($dept),
-            'Exten' => $target,
-            'Priority' => '1',
-            'CallerID' => $extension,
-            'Async' => 'true',
-        ]);
+        if (!function_exists('click_to_call_agent_display_callerid')) {
+            require_once __DIR__ . '/click_to_call.php';
+        }
+        if (!click_to_call_dept_outbound_ready($dept)) {
+            throw new RuntimeException(
+                'Bu departman için giden arama rotası tanımlı değil; arama başlatılamaz'
+            );
+        }
+        callcenter_ami_action(click_to_call_originate_action($endpoint, $dept, $target, $extension));
         return 'Arama başlatıldı; önce dahiliniz çalacaktır.';
     }
     if (count($owned) !== 1) {
@@ -1472,6 +1373,7 @@ function callcenter_agent_snapshot(array $identity): array
                 $member['state'] = (string) $memberLive['state'];
                 $member['label'] = (string) $memberLive['label'];
                 $member['peer'] = (string) ($memberLive['peer'] ?? '');
+                $member['direction'] = (string) ($memberLive['direction'] ?? '');
                 $member['call_age'] = max(0, (int) ($memberLive['call_age'] ?? 0));
             }
         }
@@ -1500,6 +1402,56 @@ function callcenter_agent_snapshot(array $identity): array
         $live['channel_events'],
         $live['queue_events']
     );
+    $extensionRow = find_ext($dept, $extension) ?? [];
+    $privacy = extension_identity_privacy($extensionRow);
+    foreach ($queueState['waiting_calls'] as &$waitingCall) {
+        if ($privacy['mask_incoming_number']) {
+            $waitingCall['caller'] = extension_mask_phone_number(
+                (string) ($waitingCall['caller'] ?? ''),
+                $privacy
+            );
+            $waitingCall['identity_masked'] = true;
+        }
+    }
+    unset($waitingCall);
+    foreach ($queueState['queues'] as &$queue) {
+        foreach ($queue['members'] as &$member) {
+            $direction = (string) ($member['direction'] ?? '');
+            if ($direction !== '' && extension_identity_masked($extensionRow, $direction)) {
+                $member['peer'] = extension_mask_phone_number(
+                    (string) ($member['peer'] ?? ''),
+                    $privacy
+                );
+                $member['identity_masked'] = true;
+            }
+        }
+        unset($member);
+    }
+    unset($queue);
+    $statusDirection = (string) ($extensionStatus['direction'] ?? '');
+    if ($statusDirection !== '' && extension_identity_masked($extensionRow, $statusDirection)) {
+        $extensionStatus['peer'] = extension_mask_phone_number(
+            (string) ($extensionStatus['peer'] ?? ''),
+            $privacy
+        );
+        $extensionStatus['identity_masked'] = true;
+    }
+    $recentCalls = callcenter_recent_calls($dept, $extension, $endpoint);
+    foreach ($recentCalls as &$recentCall) {
+        $direction = (string) ($recentCall['direction'] ?? '');
+        if ($direction !== '' && extension_identity_masked($extensionRow, $direction)) {
+            $recentCall['src'] = extension_mask_phone_number(
+                (string) ($recentCall['src'] ?? ''),
+                $privacy
+            );
+            $recentCall['dst'] = extension_mask_phone_number(
+                (string) ($recentCall['dst'] ?? ''),
+                $privacy
+            );
+            $recentCall['identity_masked'] = true;
+        }
+    }
+    unset($recentCall);
     return [
         'agent' => $identity,
         'queues' => $queueState['queues'],
@@ -1508,7 +1460,8 @@ function callcenter_agent_snapshot(array $identity): array
         'break_types' => callcenter_break_types($dept),
         'active_break' => callcenter_active_break($dept, $agent),
         'stats' => callcenter_agent_daily_stats($dept, $agent, $extension, $endpoint),
-        'recent_calls' => callcenter_recent_calls($dept, $extension, $endpoint),
+        'recent_calls' => $recentCalls,
+        'privacy' => $privacy,
         'ami_available' => $amiAvailable,
         'phone' => ['originate' => $endpoint !== '' && $amiAvailable && !$ownedChannels
                 && ($extensionStatus['state'] ?? '') === 'available',

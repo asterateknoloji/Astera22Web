@@ -1,10 +1,84 @@
 <?php
 declare(strict_types=1);
 
+function url_trigger_caller_is_masked(string $number): bool
+{
+    return str_contains($number, '*');
+}
+
+function url_trigger_click_to_call_marker(): string
+{
+    return function_exists('click_to_call_caller_name')
+        ? click_to_call_caller_name()
+        : 'Aranacak';
+}
+
+function url_trigger_is_click_to_call_caller(?string $callerName): bool
+{
+    $name = trim((string) $callerName, " \"\t");
+    if ($name === '') {
+        return false;
+    }
+    return strcasecmp($name, url_trigger_click_to_call_marker()) === 0;
+}
+
+/**
+ * AMI click-to-call agent ring leg: harici numara channel exten'de kalır;
+ * CallerID genelde dahili numarasıdır (eski originateCall 4. parametresi).
+ */
+function url_trigger_is_click_to_call_agent_leg(
+    ?string $callerName,
+    string $callerNum,
+    string $ownExtension,
+    string $channelExten,
+    string $application
+): bool {
+    if ($application === 'Dial') {
+        return false;
+    }
+    if (url_trigger_is_click_to_call_caller($callerName)) {
+        return true;
+    }
+    $callerNum = preg_replace('/\D+/', '', $callerNum) ?? '';
+    $channelExten = preg_replace('/\D+/', '', $channelExten) ?? '';
+    if ($ownExtension === '' || $callerNum === '') {
+        return false;
+    }
+    if ($callerNum !== $ownExtension) {
+        return false;
+    }
+    return $channelExten !== ''
+        && $channelExten !== $ownExtension
+        && strlen($channelExten) >= 7;
+}
+
+function url_trigger_blf_leg_should_skip(array $row): bool
+{
+    if (!empty($row['skip_url_trigger'])) {
+        return true;
+    }
+    if ((string) ($row['direction'] ?? '') === 'outgoing') {
+        return true;
+    }
+
+    return false;
+}
+
+function url_trigger_caller_digits(string $number): string
+{
+    if (url_trigger_caller_is_masked($number)) {
+        return '';
+    }
+    return preg_replace('/\D+/', '', trim($number)) ?? '';
+}
+
 function url_trigger_normalize_number(string $number, string $format): string
 {
+    if (url_trigger_caller_is_masked($number)) {
+        return '';
+    }
     $number = trim($number);
-    $digits = preg_replace('/\D+/', '', $number) ?? '';
+    $digits = url_trigger_caller_digits($number);
     if ($format === 'e164_tr') {
         if (str_starts_with($digits, '90')) {
             return '+' . $digits;
@@ -29,6 +103,9 @@ function url_trigger_build_url(
         $caller,
         (string) ($config['number_format'] ?? 'digits')
     );
+    if ($caller === '') {
+        return '';
+    }
     $replacements = [
         '{caller}' => rawurlencode($caller),
         '{extension}' => rawurlencode($extension),
@@ -60,7 +137,7 @@ function url_trigger_valid_template(string $template): bool
 
 function url_trigger_enabled_for_extension(array $config, ?array $extension): bool
 {
-    $preference = (string) ($extension['crm_trigger'] ?? 'disabled');
+    $preference = (string) ($extension['crm_trigger'] ?? 'inherit');
     return match ($preference) {
         'enabled' => true,
         'disabled' => false,
@@ -68,9 +145,37 @@ function url_trigger_enabled_for_extension(array $config, ?array $extension): bo
     };
 }
 
+function browser_url_trigger_payload(
+    ?array $config,
+    array $extension,
+    string $dept
+): ?array {
+    if (
+        !$config
+        || empty($config['url_template'])
+        || !url_trigger_enabled_for_extension($config, $extension)
+    ) {
+        return null;
+    }
+    $mode = (string) ($config['mode'] ?? 'both');
+    if (!in_array($mode, ['browser', 'both'], true)) {
+        return null;
+    }
+    return [
+        'url_template' => (string) ($config['url_template'] ?? ''),
+        'trigger' => (string) ($config['trigger'] ?? 'ring'),
+        'number_format' => (string) ($config['number_format'] ?? 'digits'),
+        'min_digits' => max(1, min(32, (int) ($config['min_digits'] ?? 7))),
+        'dept' => $dept,
+    ];
+}
+
 function url_trigger_caller_allowed(string $caller, array $config): bool
 {
-    $digits = preg_replace('/\D+/', '', $caller) ?? '';
+    $digits = url_trigger_caller_digits($caller);
+    if ($digits === '') {
+        return false;
+    }
     $minimum = max(1, min(32, (int) ($config['min_digits'] ?? 7)));
     return strlen($digits) >= $minimum;
 }

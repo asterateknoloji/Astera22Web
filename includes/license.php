@@ -5,6 +5,7 @@ const LICENSE_PUBLIC_KEY_PATH = '/etc/astera/license_ed25519.pub';
 const LICENSE_FEATURE_CODES = [
     'subscribers.extensions',
     'concurrent.external_calls',
+    'panel.users',
     'callcenter.queues',
     'callcenter.ringgroups',
     'callcenter.agents',
@@ -20,6 +21,18 @@ const LICENSE_FEATURE_CODES = [
 const LICENSE_LEGACY_FEATURE_CODES = [
     'recording.enabled',
 ];
+
+function license_default_limit(): ?int
+{
+    $configured = getenv('ASTERA_LICENSE_DEFAULT_LIMIT');
+    if ($configured === false || trim((string) $configured) === '') {
+        return null;
+    }
+    if (preg_match('/^\d+$/', trim((string) $configured)) !== 1) {
+        return 0;
+    }
+    return min(100000, max(0, (int) $configured));
+}
 
 function license_installation_identity(bool $refresh = false): array
 {
@@ -64,11 +77,13 @@ SH);
 
 function license_status(?string $deptId = null): array
 {
+    $defaultLimit = license_default_limit();
     $legacy = [
-        'mode' => 'legacy',
+        'mode' => $defaultLimit === null ? 'legacy' : 'default',
         'status' => 'valid',
         'licensed' => false,
-        'unlimited' => true,
+        'unlimited' => $defaultLimit === null,
+        'default_limit' => $defaultLimit,
         'document_id' => null,
         'license_id' => null,
         'expires_at' => null,
@@ -154,9 +169,15 @@ function license_status(?string $deptId = null): array
 function license_feature_enabled(string $featureCode, ?string $deptId = null): bool
 {
     license_validate_feature($featureCode);
+    if (function_exists('license_issuer_enabled') && license_issuer_enabled()) {
+        return true;
+    }
     $status = license_status($deptId);
     if (!empty($status['unlimited'])) {
         return true;
+    }
+    if (($status['mode'] ?? '') === 'default') {
+        return (int) ($status['default_limit'] ?? 0) > 0;
     }
     $entitlement = license_entitlement($featureCode, $deptId, (int) $status['document_id']);
     return is_array($entitlement) && (int) $entitlement['enabled_flag'] === 1;
@@ -165,9 +186,15 @@ function license_feature_enabled(string $featureCode, ?string $deptId = null): b
 function license_limit(string $featureCode, ?string $deptId = null): ?int
 {
     license_validate_feature($featureCode);
+    if (function_exists('license_issuer_enabled') && license_issuer_enabled()) {
+        return null;
+    }
     $status = license_status($deptId);
     if (!empty($status['unlimited'])) {
         return null;
+    }
+    if (($status['mode'] ?? '') === 'default') {
+        return max(0, (int) ($status['default_limit'] ?? 0));
     }
     $entitlement = license_entitlement($featureCode, $deptId, (int) $status['document_id']);
     if (!is_array($entitlement) || (int) $entitlement['enabled_flag'] !== 1
@@ -180,6 +207,9 @@ function license_limit(string $featureCode, ?string $deptId = null): ?int
 function license_has_tenant_entitlement(string $featureCode, string $deptId): bool
 {
     license_validate_feature($featureCode);
+    if (function_exists('license_issuer_enabled') && license_issuer_enabled()) {
+        return false;
+    }
     $status = license_status($deptId);
     if (!empty($status['unlimited']) || empty($status['document_id'])) {
         return false;
@@ -215,6 +245,7 @@ function license_usage(string $featureCode, ?string $deptId = null): int
     $params = $deptId === null ? [] : ['dept_id' => $deptId];
     $queries = [
         'subscribers.extensions' => "SELECT count(*) FROM pbx_config_entities WHERE parent_entity_id IS NULL AND store_name = 'extensions'{$where}",
+        'panel.users' => "SELECT count(*) FROM panel_users" . ($deptId === null ? '' : ' WHERE dept_id = :dept_id'),
         'callcenter.queues' => "SELECT count(*) FROM pbx_config_entities WHERE parent_entity_id IS NULL AND store_name = 'queues'{$where}",
         'callcenter.ringgroups' => "SELECT count(*) FROM pbx_config_entities WHERE parent_entity_id IS NULL AND store_name = 'ringgroups'{$where}",
         'callcenter.agents' => "SELECT count(*) FROM callcenter_agents WHERE status = 'active'{$where}",
@@ -272,6 +303,9 @@ function license_external_call_usage(?string $deptId = null): int
 
 function license_assert_feature(string $featureCode, ?string $deptId = null): void
 {
+    if (function_exists('license_issuer_enabled') && license_issuer_enabled()) {
+        return;
+    }
     $status = license_status($deptId);
     if (($status['status'] ?? '') === 'expired') {
         throw new RuntimeException('Lisans süresi dolduğu için yeni işlem oluşturulamaz');

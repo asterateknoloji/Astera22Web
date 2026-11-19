@@ -5,6 +5,9 @@ require_once dirname(__DIR__) . '/config.php';
 require_once __DIR__ . '/helpers.php';
 require_once __DIR__ . '/store.php';
 require_once __DIR__ . '/pbx_repository.php';
+require_once __DIR__ . '/panel_users.php';
+require_once __DIR__ . '/extension_privacy.php';
+require_once __DIR__ . '/extension_recording.php';
 require_once __DIR__ . '/ssh.php';
 require_once __DIR__ . '/license.php';
 require_once __DIR__ . '/license_issuer.php';
@@ -22,6 +25,11 @@ require_once __DIR__ . '/url_trigger.php';
 require_once __DIR__ . '/generator.php';
 require_once __DIR__ . '/crm.php';
 require_once __DIR__ . '/crm_repository.php';
+require_once __DIR__ . '/visual_ivr.php';
+require_once __DIR__ . '/visual_ivr_contexts.php';
+require_once __DIR__ . '/visual_ivr_publish.php';
+require_once __DIR__ . '/visual_ivr_modules.php';
+require_once __DIR__ . '/visual_ivr_db_admin.php';
 
 if (session_status() !== PHP_SESSION_ACTIVE) {
     $sessionOptions = [];

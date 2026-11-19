@@ -69,6 +69,7 @@ function dest_catalog(?string $deptId): array
             $firm = $deptId ? '' : (' · ' . dept_name((string) ($row['dept'] ?? '')));
             $out[$type][] = [
                 'id' => $id,
+                'dept' => (string) ($row['dept'] ?? ''),
                 'label' => trim($label . ' ' . $ext . ' ' . $name . $firm),
             ];
         }

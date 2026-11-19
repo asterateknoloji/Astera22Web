@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # ASTERA PBX migration installer
+# Schema target: migrations through 072_panel_user_extension_scope.
+# 053_license_issuer is intentionally skipped on customer PBX installs.
 #
 # Run on the NEW Ubuntu PBX only:
 #   sudo bash install_new_pbx.sh
@@ -28,6 +30,8 @@ SOURCE_SSH_PORT="${SOURCE_SSH_PORT:-22}"
 SOURCE_SSH_KEY="${SOURCE_SSH_KEY:-}"
 SOURCE_APP_DIR="${SOURCE_APP_DIR:-/var/www/astera}"
 TARGET_APP_DIR="${TARGET_APP_DIR:-/var/www/astera}"
+SOURCE_CLOUDFLARE_TOKEN_FILE="${SOURCE_CLOUDFLARE_TOKEN_FILE:-/etc/astera/cloudflare-api-token}"
+CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-}"
 DB_NAME="${DB_NAME:-asterisk}"
 SOURCE_PANEL_DOMAIN="${SOURCE_PANEL_DOMAIN:-santral.astera.com.tr}"
 CUSTOMER_NAME="${CUSTOMER_NAME:-}"
@@ -41,6 +45,7 @@ MAIL_TEST_CONFIRMED="${MAIL_TEST_CONFIRMED:-}"
 ASTERISK_SERIES="${ASTERISK_SERIES:-22}"
 ASTERISK_BUILD_JOBS="${ASTERISK_BUILD_JOBS:-2}"
 POSTGRESQL_MAJOR="${POSTGRESQL_MAJOR:-18}"
+VISUAL_IVR_AGI_ENABLED="${VISUAL_IVR_AGI_ENABLED:-0}"
 ACTIVATE=0
 FORCE=0
 ASSUME_YES=0
@@ -74,10 +79,12 @@ Istege bagli ortam degiskenleri:
   PBX_HOSTNAME=ASTERA-PBX002        (girilmezse PBX_NAME'den oluşturulur)
   PANEL_DOMAIN=pbx002.example.com   (PBX_NAME yerine kullanılabilir)
   MAIL_TEST_CONFIRMED=yes           (yalnızca e-posta teslimi önceden doğrulandıysa)
+  VISUAL_IVR_AGI_ENABLED=0          (HTTP/DB AGI varsayılan olarak devre dışı)
   Alarm bildirimleri otomatik olarak tuncay@asterateknoloji.com.tr ve
   teknik@asterateknoloji.com.tr adreslerine gönderilir.
   LETSENCRYPT_EMAIL=admin@example.com
-  CLOUDFLARE_API_TOKEN='...'        (komut geçmişine yazmak yerine export edin)
+  CLOUDFLARE_API_TOKEN='...'        (verilmezse kaynak root-only token dosyasından alınır)
+  SOURCE_CLOUDFLARE_TOKEN_FILE=/etc/astera/cloudflare-api-token
   SOURCE_HOST=192.168.181.74 TARGET_HOST=192.168.181.87
 
 Onerilen guvenli ilk calisma:
@@ -198,6 +205,8 @@ valid_ipv4 "$TARGET_HOST" || die "Gecersiz hedef IP: $TARGET_HOST"
     || die "ASTERISK_BUILD_JOBS 1 ile 8 arasinda olmalidir."
 [[ "$POSTGRESQL_MAJOR" =~ ^(14|15|16|17|18)$ ]] \
     || die "POSTGRESQL_MAJOR 14-18 araliginda olmalidir."
+[[ "$VISUAL_IVR_AGI_ENABLED" =~ ^[01]$ ]] \
+    || die "VISUAL_IVR_AGI_ENABLED yalnizca 0 veya 1 olabilir."
 
 if ! ip -4 -o addr show scope global | awk '{print $4}' | cut -d/ -f1 | grep -Fxq "$TARGET_HOST"; then
     die "Bu makinede hedef IP ($TARGET_HOST) bulunamadi. Betigi yalnizca yeni santralde calistirin."
@@ -305,7 +314,18 @@ apt-get install -y --no-install-recommends \
     "postgresql-${POSTGRESQL_MAJOR}" "postgresql-client-${POSTGRESQL_MAJOR}" \
     nginx certbot python3 python3-certbot-nginx ufw fail2ban ipset network-manager postfix mailutils systemd-timesyncd \
     iproute2 net-tools iputils-ping dnsutils ethtool traceroute mtr-tiny mc glances sngrep \
-    php-fpm php-cli php-pgsql php-mbstring php-curl php-xml php-zip php-intl php-gd
+    php-fpm php-cli php-pgsql php-mysql php-mbstring php-curl php-xml php-zip php-intl php-gd
+
+log "Zorunlu PHP uzantilari dogrulaniyor"
+for required_php_ext in curl pdo_pgsql pdo_mysql; do
+    php -m | grep -Fxq "$required_php_ext" \
+        || die "Zorunlu PHP uzantisi yuklu degil: $required_php_ext"
+done
+for optional_php_ext in pdo_sqlsrv pdo_odbc pdo_oci oci8; do
+    if ! php -m | grep -Fxq "$optional_php_ext"; then
+        log "Bilgi: PHP $optional_php_ext yuklu degil (Visual IVR SQL Server/ODBC/Oracle icin gerekebilir)"
+    fi
+done
 
 log "NetworkManager metin arayuzu (nmtui) kontrol ediliyor"
 if ! command -v nmtui >/dev/null 2>&1; then
@@ -694,6 +714,19 @@ if ! ssh_error="$(remote "true" 2>&1)"; then
         || die "Kaynak SSH kimlik dogrulamasi 3 denemede basarisiz oldu."
 fi
 
+if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+    CLOUDFLARE_API_TOKEN="$(
+        remote "test -r $(printf '%q' "$SOURCE_CLOUDFLARE_TOKEN_FILE") \
+            && cat $(printf '%q' "$SOURCE_CLOUDFLARE_TOKEN_FILE")" 2>/dev/null \
+            || true
+    )"
+    CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN//$'\r'/}"
+    CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN//$'\n'/}"
+fi
+[[ "$CLOUDFLARE_API_TOKEN" =~ ^[A-Za-z0-9_-]{20,256}$ ]] \
+    || die "Cloudflare API token bulunamadi veya gecersiz: $SOURCE_CLOUDFLARE_TOKEN_FILE"
+export CLOUDFLARE_API_TOKEN
+
 log "Kaynak santral salt-okunur on kontrolden geciriliyor"
 remote "set -e
     test -d $(printf '%q' "$SOURCE_APP_DIR")
@@ -708,6 +741,11 @@ remote "set -e
         system_power_root.sh fail2ban_root.sh fail2ban_mail_root.sh geoip_root.sh; do
         test -f $(printf '%q' "$SOURCE_APP_DIR")/bin/\$helper \
             || { printf 'Eksik kaynak yardimci dosya: %s\\n' \"\$helper\" >&2; exit 1; }
+    done
+    for test_file in custom_extension_include_test.php extension_recording_test.php \
+        visual_ivr_http_runtime_test.php visual_ivr_db_runtime_test.php; do
+        test -f $(printf '%q' "$SOURCE_APP_DIR")/tests/\$test_file \
+            || { printf 'Eksik kaynak test dosyasi: tests/%s\\n' \"\$test_file\" >&2; exit 1; }
     done
     test -f $(printf '%q' "$SOURCE_APP_DIR")/ops/asterisk/app_queue_announce_startdelay.patch \
         || { printf 'Eksik Asterisk kuyruk yamasi\\n' >&2; exit 1; }
@@ -1196,6 +1234,7 @@ LICENSING_MIGRATION="$TARGET_APP_DIR/migrations/052_licensing.sql"
     || die "Lisanslama migration dosyasi bulunamadi: $LICENSING_MIGRATION"
 log "Lisans tablolari ve panel yazma yetkileri zorunlu olarak uygulanıyor"
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" <"$LICENSING_MIGRATION"
+log "053_license_issuer.sql musteri santralinde atlanir (ASTERA_LICENSE_ISSUER_ENABLED=0)"
 for migration in \
     014_callcenter_permissions.sql \
     015_callcenter_audit_logs.sql \
@@ -1227,7 +1266,24 @@ for migration in \
     050_queue_notification_templates.sql \
     051_trunk_alarm_defaults.sql \
     054_callcenter_optional_password_change.sql \
-    055_ringgroup_licensing.sql; do
+    055_ringgroup_licensing.sql \
+    056_report_mail_schedules.sql \
+    057_report_mail_report_filters.sql \
+    058_extension_caller_privacy.sql \
+    059_extension_short_number_privacy.sql \
+    060_visual_ivr_designer.sql \
+    061_visual_ivr_contexts.sql \
+    062_visual_ivr_variables.sql \
+    063_visual_ivr_http_operations.sql \
+    064_visual_ivr_modules.sql \
+    065_visual_ivr_context_designer.sql \
+    066_visual_ivr_database_operations.sql \
+    067_visual_ivr_database_driver_adapters.sql \
+    068_visual_ivr_publish_artifacts.sql \
+    069_visual_ivr_department_routes.sql \
+    070_extension_recording_options.sql \
+    071_panel_users.sql \
+    072_panel_user_extension_scope.sql; do
     migration_path="$TARGET_APP_DIR/migrations/$migration"
     [[ -s "$migration_path" ]] || die "Migration dosyasi bulunamadi: $migration_path"
     sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" <"$migration_path"
@@ -1461,6 +1517,11 @@ ASTERA_SSH_KNOWN_HOSTS=/etc/astera/known_hosts
 ASTERA_PANEL_DOMAIN=$PANEL_DOMAIN
 ASTERA_DB_NAME=$DB_NAME
 ASTERA_LICENSE_ISSUER_ENABLED=0
+ASTERA_LICENSE_DEFAULT_LIMIT=10
+ASTERA_IVR_HTTP_RUNTIME_ENABLED=$VISUAL_IVR_AGI_ENABLED
+ASTERA_IVR_HTTP_AGI_PATH=/var/lib/asterisk/agi-bin/astera_http_operation.php
+ASTERA_IVR_DB_RUNTIME_ENABLED=$VISUAL_IVR_AGI_ENABLED
+ASTERA_IVR_DB_AGI_PATH=/var/lib/asterisk/agi-bin/astera_db_operation.php
 ENV
 chown root:astera-panel /etc/astera/astera.env
 chmod 0640 /etc/astera/astera.env
@@ -1485,6 +1546,61 @@ chown -R asterisk:asterisk \
     /etc/asterisk /var/lib/asterisk /var/spool/asterisk /var/log/asterisk
 find /etc/asterisk -type d -exec chmod 750 {} +
 find /etc/asterisk -type f -exec chmod 640 {} +
+
+if [[ "$VISUAL_IVR_AGI_ENABLED" == "1" ]]; then
+    log "Visual IVR HTTP/DB AGI calisma zamanlari kuruluyor"
+    IVR_HTTP_AGI_SRC="$TARGET_APP_DIR/bin/astera_http_operation.php"
+    IVR_DB_AGI_SRC="$TARGET_APP_DIR/bin/astera_db_operation.php"
+    IVR_HTTP_RUNTIME_SRC="$TARGET_APP_DIR/includes/visual_ivr_http_runtime.php"
+    IVR_DB_RUNTIME_SRC="$TARGET_APP_DIR/includes/visual_ivr_db_runtime.php"
+    for ivr_runtime_src in \
+        "$IVR_HTTP_AGI_SRC" "$IVR_DB_AGI_SRC" \
+        "$IVR_HTTP_RUNTIME_SRC" "$IVR_DB_RUNTIME_SRC"; do
+        [[ -s "$ivr_runtime_src" ]] \
+            || die "Visual IVR kaynak dosyasi bulunamadi: $ivr_runtime_src"
+        php -l "$ivr_runtime_src" >/dev/null
+    done
+    install -d -m 0755 -o root -g root /usr/share/astera/agi
+    install -d -m 0755 -o root -g asterisk /var/lib/asterisk/agi-bin
+    install_visual_ivr_runtime() {
+        local src=$1 dest=$2 mode=$3
+        local runtime_tmp
+        runtime_tmp="$(mktemp "$(dirname "$dest")/.ivr-runtime.XXXXXX")"
+        install -m "$mode" -o root -g asterisk "$src" "$runtime_tmp"
+        mv -f "$runtime_tmp" "$dest"
+    }
+    install_visual_ivr_runtime "$IVR_HTTP_RUNTIME_SRC" /usr/share/astera/agi/visual_ivr_http_runtime.php 0640
+    install_visual_ivr_runtime "$IVR_DB_RUNTIME_SRC" /usr/share/astera/agi/visual_ivr_db_runtime.php 0640
+    install_visual_ivr_runtime "$IVR_HTTP_AGI_SRC" /var/lib/asterisk/agi-bin/astera_http_operation.php 0755
+    install_visual_ivr_runtime "$IVR_DB_AGI_SRC" /var/lib/asterisk/agi-bin/astera_db_operation.php 0750
+    IVR_HTTP_ENV="/etc/astera/ivr-http.env"
+    IVR_DB_ENV="/etc/astera/ivr-db.env"
+    if [[ ! -f "$IVR_HTTP_ENV" ]]; then
+        cat >"$IVR_HTTP_ENV" <<'EOF'
+; Astera Visual IVR HTTP/API secrets (env:ASTERA_IVR_SECRET_* refs in the graph)
+; Example: ASTERA_IVR_SECRET_CUSTOMER_PASSWORD=replace-me
+EOF
+        chown root:asterisk "$IVR_HTTP_ENV"
+        chmod 0640 "$IVR_HTTP_ENV"
+    fi
+    if [[ ! -f "$IVR_DB_ENV" ]]; then
+        cat >"$IVR_DB_ENV" <<'EOF'
+; Astera Visual IVR database credentials (env:ASTERA_IVR_DB_* refs)
+; Example: ASTERA_IVR_DB_CRM_PASSWORD=replace-me
+EOF
+        chown root:asterisk "$IVR_DB_ENV"
+        chmod 0640 "$IVR_DB_ENV"
+    fi
+    sudo -u asterisk test -x /var/lib/asterisk/agi-bin/astera_http_operation.php
+    sudo -u asterisk test -x /var/lib/asterisk/agi-bin/astera_db_operation.php
+    sudo -u asterisk test -r /usr/share/astera/agi/visual_ivr_http_runtime.php
+    sudo -u asterisk test -r /usr/share/astera/agi/visual_ivr_db_runtime.php
+else
+    log "Visual IVR HTTP/DB AGI devre disi; runtime kurulmayacak"
+    rm -f \
+        /var/lib/asterisk/agi-bin/astera_http_operation.php \
+        /var/lib/asterisk/agi-bin/astera_db_operation.php
+fi
 
 log "Kuyruklar firma bekleme muzigi sinifina aliniyor"
 sudo -u astera-panel env ASTERA_APP_DIR="$TARGET_APP_DIR" php -r '
@@ -1518,6 +1634,19 @@ mapfile -t MOH_DEPT_CODES < <(
 )
 for moh_code in "${MOH_DEPT_CODES[@]}"; do
     [[ "$moh_code" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    custom_extensions="/etc/asterisk/from-${moh_code}_custom.conf"
+    if [[ ! -e "$custom_extensions" ]]; then
+        custom_temp="$(mktemp /etc/asterisk/.from-custom.XXXXXX)"
+        {
+            printf '; Custom extensions for department %s\n' "$moh_code"
+            printf "%s\n" "; Manually add extensions here; changes take effect after 'dialplan reload'."
+            printf '; Do not remove this file; it is included by generated from-%s context.\n' "$moh_code"
+        } >"$custom_temp"
+        chown root:asterisk "$custom_temp"
+        chmod 0640 "$custom_temp"
+        ln "$custom_temp" "$custom_extensions" 2>/dev/null || true
+        rm -f "$custom_temp"
+    fi
     moh_dir="/var/lib/asterisk/moh/$moh_code"
     moh_fallback="$moh_dir/astera-default-Fur-Elise.wav"
     install -d -m 0755 -o asterisk -g asterisk "$moh_dir"
@@ -1530,6 +1659,8 @@ for moh_code in "${MOH_DEPT_CODES[@]}"; do
         chown -h asterisk:asterisk "$moh_fallback"
     fi
 done
+install -d -m 0755 -o asterisk -g asterisk /etc/asterisk/astera-ivr-routes
+install -d -m 0755 -o asterisk -g asterisk /etc/asterisk/astera-ivr-published
 
 log "PHP-FPM ve Nginx yapilandiriliyor"
 PHP_FPM_SERVICE=""
@@ -1582,12 +1713,23 @@ server {
     listen 80 default_server;
     listen [::]:80 default_server;
     server_name $PANEL_DOMAIN $TARGET_HOST;
+    root $TARGET_APP_DIR;
+    index index.php;
     location ^~ /provision/ {
         alias /var/lib/astera/provisioning/;
         allow $PROVISION_NETWORK;
         deny all;
         default_type application/octet-stream;
         add_header Cache-Control "no-store";
+    }
+    location ~ ^/rehber/(?:([A-Za-z0-9_-]+)/)?rehber\\.xml$ {
+        allow $PROVISION_NETWORK;
+        deny all;
+        include fastcgi_params;
+        fastcgi_pass unix:$PHP_SOCKET;
+        fastcgi_param SCRIPT_FILENAME /var/www/astera/rehber/index.php;
+        fastcgi_param QUERY_STRING dept=\$1;
+        add_header Cache-Control 'public, max-age=60' always;
     }
     location / {
         return 301 https://\$host\$request_uri;
@@ -1614,6 +1756,16 @@ server {
         deny all;
         default_type application/octet-stream;
         add_header Cache-Control "no-store";
+    }
+
+    location ~ ^/rehber/(?:([A-Za-z0-9_-]+)/)?rehber\\.xml$ {
+        allow $PROVISION_NETWORK;
+        deny all;
+        include fastcgi_params;
+        fastcgi_pass unix:$PHP_SOCKET;
+        fastcgi_param SCRIPT_FILENAME /var/www/astera/rehber/index.php;
+        fastcgi_param QUERY_STRING dept=\$1;
+        add_header Cache-Control 'public, max-age=60' always;
     }
 
     location = /asterisk-ws {
@@ -1698,8 +1850,17 @@ fi
 if [[ -f "$TARGET_APP_DIR/ops/systemd/astera-queue-notifications.timer" ]]; then
     cp "$TARGET_APP_DIR/ops/systemd/astera-queue-notifications.timer" /etc/systemd/system/
 fi
+if [[ -f "$TARGET_APP_DIR/ops/systemd/astera-report-mail.service" ]]; then
+    cp "$TARGET_APP_DIR/ops/systemd/astera-report-mail.service" /etc/systemd/system/
+fi
+if [[ -f "$TARGET_APP_DIR/ops/systemd/astera-report-mail.timer" ]]; then
+    cp "$TARGET_APP_DIR/ops/systemd/astera-report-mail.timer" /etc/systemd/system/
+fi
 if [[ -f "$TARGET_APP_DIR/ops/systemd/astera-fidelio-fias.service" ]]; then
     cp "$TARGET_APP_DIR/ops/systemd/astera-fidelio-fias.service" /etc/systemd/system/
+fi
+if [[ -f "$TARGET_APP_DIR/ops/systemd/astera-ami.service" ]]; then
+    cp "$TARGET_APP_DIR/ops/systemd/astera-ami.service" /etc/systemd/system/
 fi
 if [[ -f "$TARGET_APP_DIR/ops/systemd/astera-syslog-export.service" ]]; then
     cp "$TARGET_APP_DIR/ops/systemd/astera-syslog-export.service" /etc/systemd/system/
@@ -1743,6 +1904,8 @@ install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/fail2ban_mail_root.sh" /usr/local/sbin/astera-fail2ban-mail
 install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/geoip_root.sh" /usr/local/sbin/astera-geoip
+install -m 0755 -o root -g root \
+    "$TARGET_APP_DIR/ops/sbin/astera-pbx-apply" /usr/local/sbin/astera-pbx-apply
 install -d -m 0750 -o root -g astera-panel /etc/astera
 install -m 0644 -o root -g root \
     "$TARGET_APP_DIR/ops/license/license_ed25519.pub" /etc/astera/license_ed25519.pub
@@ -1759,6 +1922,11 @@ astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-backup-files *
 SUDOERS
 chmod 0440 /etc/sudoers.d/astera-backup
 visudo -cf /etc/sudoers.d/astera-backup >/dev/null
+cat >/etc/sudoers.d/astera-pbx-apply <<'SUDOERS'
+astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-pbx-apply *
+SUDOERS
+chmod 0440 /etc/sudoers.d/astera-pbx-apply
+visudo -cf /etc/sudoers.d/astera-pbx-apply >/dev/null
 cat >/etc/sudoers.d/astera-system-update <<'SUDOERS'
 astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-system-update *
 SUDOERS
@@ -1832,6 +2000,8 @@ UPDATE license_signed_documents SET updated_at = updated_at WHERE FALSE;
 ROLLBACK;
 SQL
 
+[[ -f /etc/systemd/system/astera-ami.service ]] \
+    && systemctl enable --now astera-ami.service
 [[ -f /etc/systemd/system/astera-url-trigger.service ]] \
     && systemctl enable --now astera-url-trigger.service
 [[ -f /etc/systemd/system/astera-cdr-partitions.timer ]] \
@@ -1840,6 +2010,8 @@ SQL
     && systemctl enable --now astera-alarms.timer
 [[ -f /etc/systemd/system/astera-queue-notifications.timer ]] \
     && systemctl enable --now astera-queue-notifications.timer
+[[ -f /etc/systemd/system/astera-report-mail.timer ]] \
+    && systemctl enable --now astera-report-mail.timer
 [[ -f /etc/systemd/system/astera-fidelio-fias.service ]] \
     && systemctl enable --now astera-fidelio-fias.service
 [[ -f /etc/systemd/system/astera-syslog-export.service ]] \
@@ -1875,11 +2047,8 @@ fi
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
     log "Etkin UFW icin gerekli portlar aciliyor"
-    for interface in $(ip -o -4 route show default \
-        | awk '{for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' \
-        | sort -u); do
-        ip -o -4 route show proto kernel scope link dev "$interface"
-    done \
+    /usr/bin/python3 "$TARGET_APP_DIR/bin/configure_ufw_early_trust.py"
+    ip -o -4 route show proto kernel scope link \
         | awk '$1 ~ /^10\./ || $1 ~ /^192\.168\./ || $1 ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ {print $1}' \
         | sort -u \
         | while IFS= read -r network; do
@@ -1941,6 +2110,7 @@ php -l "$TARGET_APP_DIR/system_power.php"
 php -l "$TARGET_APP_DIR/includes/fail2ban.php"
 php -l "$TARGET_APP_DIR/pages/fail2ban.php"
 php -l "$TARGET_APP_DIR/fail2ban.php"
+python3 -m py_compile "$TARGET_APP_DIR/bin/configure_ufw_early_trust.py"
 bash -n "$TARGET_APP_DIR/bin/backup_restore_root.sh"
 bash -n "$TARGET_APP_DIR/bin/backup_dump_root.sh"
 bash -n "$TARGET_APP_DIR/bin/backup_files_root.sh"
@@ -1960,6 +2130,61 @@ php -l "$TARGET_APP_DIR/tools/license_issue.php"
 php -l "$TARGET_APP_DIR/pages/security.php"
 php -l "$TARGET_APP_DIR/pages/provisioning.php"
 php -l "$TARGET_APP_DIR/includes/provisioning.php"
+php -l "$TARGET_APP_DIR/includes/extension_recording.php"
+php -l "$TARGET_APP_DIR/bin/astera_http_operation.php"
+php -l "$TARGET_APP_DIR/bin/astera_db_operation.php"
+php -l "$TARGET_APP_DIR/includes/visual_ivr_http_runtime.php"
+php -l "$TARGET_APP_DIR/includes/visual_ivr_db_runtime.php"
+php -l "$TARGET_APP_DIR/includes/visual_ivr.php"
+php -l "$TARGET_APP_DIR/includes/visual_ivr_contexts.php"
+php -l "$TARGET_APP_DIR/includes/visual_ivr_publish.php"
+php -l "$TARGET_APP_DIR/includes/visual_ivr_db_admin.php"
+php -l "$TARGET_APP_DIR/rehber/index.php"
+php -l "$TARGET_APP_DIR/includes/yealink_phonebook.php"
+test -s "$TARGET_APP_DIR/rehber/index.php"
+test -s "$TARGET_APP_DIR/includes/yealink_phonebook.php"
+php "$TARGET_APP_DIR/tests/custom_extension_include_test.php"
+php "$TARGET_APP_DIR/tests/extension_recording_test.php"
+if [[ "$VISUAL_IVR_AGI_ENABLED" == "1" ]]; then
+    php "$TARGET_APP_DIR/tests/visual_ivr_http_runtime_test.php"
+    php "$TARGET_APP_DIR/tests/visual_ivr_db_runtime_test.php"
+    sudo -u asterisk test -x /var/lib/asterisk/agi-bin/astera_http_operation.php
+    sudo -u asterisk test -x /var/lib/asterisk/agi-bin/astera_db_operation.php
+    sudo -u asterisk test -r /usr/share/astera/agi/visual_ivr_http_runtime.php
+    sudo -u asterisk test -r /usr/share/astera/agi/visual_ivr_db_runtime.php
+else
+    grep -Fxq 'ASTERA_IVR_HTTP_RUNTIME_ENABLED=0' /etc/astera/astera.env
+    grep -Fxq 'ASTERA_IVR_DB_RUNTIME_ENABLED=0' /etc/astera/astera.env
+    test ! -e /var/lib/asterisk/agi-bin/astera_http_operation.php
+    test ! -e /var/lib/asterisk/agi-bin/astera_db_operation.php
+fi
+test -d /etc/asterisk/astera-ivr-routes
+test -d /etc/asterisk/astera-ivr-published
+mapfile -t CUSTOM_EXTENSION_DEPT_CODES < <(
+    sudo -u astera-panel env ASTERA_APP_DIR="$TARGET_APP_DIR" php -r '
+        require getenv("ASTERA_APP_DIR") . "/includes/bootstrap.php";
+        foreach (departments() as $department) {
+            $code = dept_code_of((string) ($department["id"] ?? ""));
+            if ($code !== "") {
+                echo $code, PHP_EOL;
+            }
+        }
+    '
+)
+for dept_code in "${CUSTOM_EXTENSION_DEPT_CODES[@]}"; do
+    [[ "$dept_code" =~ ^[A-Za-z0-9_-]+$ ]] || continue
+    test -e "/etc/asterisk/from-${dept_code}_custom.conf" \
+        || die "Firma ozel dahili dosyasi eksik: /etc/asterisk/from-${dept_code}_custom.conf"
+done
+if curl -kfsS --interface "$TARGET_HOST" --max-time 15 \
+    --resolve "$PANEL_DOMAIN:443:127.0.0.1" \
+    "https://$PANEL_DOMAIN/rehber/rehber.xml" \
+    -o "$WORK_DIR/rehber-check.xml"; then
+    grep -Fq '<YealinkIPPhoneDirectory>' "$WORK_DIR/rehber-check.xml" \
+        || die "Yealink rehber.xml kok ogesi dogrulanamadi."
+else
+    log "Yealink rehber.xml HTTP testi atlandi (ag kisiti veya henuz yayin yok)"
+fi
 sudo -u postgres psql -d "$DB_NAME" -Atqc 'SELECT current_database()' | grep -Fxq "$DB_NAME"
 sudo -u postgres psql -d "$DB_NAME" -Atqc \
     "SELECT version FROM astera_schema_migrations WHERE version='021_callcenter_agent_phone_mode'" \
@@ -1998,6 +2223,25 @@ sudo -u postgres psql -d "$DB_NAME" -Atqc \
        ('license_entitlements'),('license_audit_events'),
        ('license_usage_snapshots')
      ) AS licensing_tables(table_name)" | grep -Fxq 't'
+sudo -u postgres psql -d "$DB_NAME" -Atqc \
+    "SELECT version FROM astera_schema_migrations WHERE version='072_panel_user_extension_scope'" \
+    | grep -Fxq '072_panel_user_extension_scope'
+sudo -u postgres psql -d "$DB_NAME" -Atqc \
+    "SELECT count(*) FROM astera_schema_migrations
+     WHERE version IN (
+       '060_visual_ivr_designer','061_visual_ivr_contexts','062_visual_ivr_variables',
+       '063_visual_ivr_http_operations','064_visual_ivr_modules','065_visual_ivr_context_designer',
+       '066_visual_ivr_database_operations','067_visual_ivr_database_driver_adapters',
+       '068_visual_ivr_publish_artifacts','069_visual_ivr_department_routes',
+       '070_extension_recording_options'
+     )" | grep -Fxq '11'
+sudo -u postgres psql -d "$DB_NAME" -Atqc \
+    "SELECT count(*) FROM information_schema.tables
+     WHERE table_schema='public' AND table_name IN (
+       'ivr_projects','ivr_versions','ivr_contexts',
+       'ivr_http_endpoints','ivr_db_connections','ivr_db_operations',
+       'ivr_publish_records','ivr_published_entries'
+     )" | grep -Fxq '8'
 test -d /var/lib/astera/provisioning
 sudo -u postgres psql -d "$DB_NAME" -Atqc \
     "SELECT count(*) FROM information_schema.tables
@@ -2028,6 +2272,8 @@ fi
 test -x /usr/local/sbin/astera-backup-restore
 test -x /usr/local/sbin/astera-backup-dump
 test -x /usr/local/sbin/astera-backup-files
+test -x /usr/local/sbin/astera-pbx-apply
+visudo -cf /etc/sudoers.d/astera-pbx-apply >/dev/null
 systemctl is-active --quiet astera-backup-worker.service
 test -x /usr/local/sbin/astera-network-routes
 systemctl is-active --quiet astera-network-routes.service

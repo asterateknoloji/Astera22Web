@@ -11,6 +11,51 @@ function dept_by_id(string $id): ?array
     return find_by('departments', 'id', $id);
 }
 
+function department_next_code(?array $rows = null): string
+{
+    $used = [];
+    foreach ($rows ?? departments() as $department) {
+        $code = (string) ($department['code'] ?? $department['id'] ?? '');
+        if (preg_match('/^\d+$/', $code) === 1) {
+            $used[(int) $code] = true;
+        }
+    }
+
+    for ($code = 110; $code <= 999999990; $code += 10) {
+        if (!isset($used[$code])) {
+            return (string) $code;
+        }
+    }
+
+    throw new RuntimeException('Otomatik firma kodu üst sınırına ulaşıldı');
+}
+
+function department_create_with_auto_code(array $department): array
+{
+    $lockPath = DATA_PATH . DIRECTORY_SEPARATOR . '.department-code.lock';
+    $lock = fopen($lockPath, 'c+');
+    if ($lock === false || !flock($lock, LOCK_EX)) {
+        if (is_resource($lock)) {
+            fclose($lock);
+        }
+        throw new RuntimeException('Firma kodu ayırma kilidi alınamadı');
+    }
+
+    try {
+        store_cache_forget('departments');
+        $rows = departments();
+        $code = department_next_code($rows);
+        $department['id'] = $code;
+        $department['code'] = $code;
+        $rows[] = $department;
+        store_write('departments', $rows);
+        return $department;
+    } finally {
+        flock($lock, LOCK_UN);
+        fclose($lock);
+    }
+}
+
 function is_super(): bool
 {
     return empty($_SESSION['user_dept']);
@@ -44,6 +89,9 @@ function department_extension_count(string $deptId): int
 
 function department_extension_limit(string $deptId): int
 {
+    if (function_exists('license_issuer_enabled') && license_issuer_enabled()) {
+        return 0;
+    }
     $department = dept_by_id($deptId);
     return max(0, (int) ($department['extension_limit'] ?? 0));
 }
@@ -179,7 +227,10 @@ function can_page(string $page): bool
     if (is_super()) {
         return true;
     }
-    return !in_array($page, ['departments', 'contexts', 'system', 'ntp', 'ami', 'license', 'license_manager', 'fail2ban', 'alarmlar', 'integrations', 'backup', 'network', 'logs', 'security', 'ssl'], true);
+    if (!empty($_SESSION['panel_user_id'])) {
+        return panel_user_can_page($page);
+    }
+    return !in_array($page, ['departments', 'users', 'contexts', 'system', 'ntp', 'ami', 'license', 'license_manager', 'fail2ban', 'alarmlar', 'integrations', 'backup', 'network', 'logs', 'security', 'ssl'], true);
 }
 
 function migrate_tenants(): void

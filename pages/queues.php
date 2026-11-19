@@ -63,7 +63,7 @@ foreach (departments() as $department) {
             <tr>
                 <?php if ($showDept): ?><th>Firma</th><?php endif; ?>
                 <th>Kuyruk</th>
-                <th>Dahili</th>
+                <th>Kuyruk numarası</th>
                 <th>Strateji</th>
                 <th>Kayıt</th>
                 <th>Üyeler</th>

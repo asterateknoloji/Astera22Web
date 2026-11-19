@@ -29,8 +29,8 @@ $showDept = current_dept_id() === null;
                 <td><?= ($row['enabled'] ?? true) ? 'Etkin' : 'Devre dışı' ?></td>
                 <td>
                     <?= ($row['inbound_mode'] ?? (($row['type'] ?? '') === 'peer' ? 'direct' : 'routes')) === 'direct'
-                        ? 'Doğrudan dahili'
-                        : 'Gelen kuralları' ?>
+                        ? 'Internal / Dahili'
+                        : 'PSTN / Gelen kuralları' ?>
                 </td>
                 <td><?= e($row['host'] ?? '') ?>:<?= e($row['port'] ?? 5060) ?></td>
                 <td><?= e($row['username'] ?? '') ?></td>

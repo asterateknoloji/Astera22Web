@@ -2,6 +2,8 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/includes/bootstrap.php';
+require_once __DIR__ . '/includes/extension_recording.php';
+require_once __DIR__ . '/includes/extension_did.php';
 
 $action = (string) ($_POST['action'] ?? '');
 $webphoneCrmAccess = false;
@@ -32,6 +34,9 @@ if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
 }
 if (!csrf_ok()) {
     json_out(['ok' => false, 'error' => 'Güvenlik doğrulaması başarısız'], 403);
+}
+if (!panel_user_can_action($action)) {
+    json_out(['ok' => false, 'error' => 'Bu işlem için menü yetkiniz yok'], 403);
 }
 
 function security_networks(string|array $input): array
@@ -338,6 +343,224 @@ function pri_detected_spans(string $output): array
 
 try {
     switch ($action) {
+        case 'visual_ivr_catalog':
+            $dept = require_dept_id();
+            json_out(['ok' => true, 'catalog' => visual_ivr_config_catalog($dept)]);
+
+        case 'visual_ivr_integration_catalog':
+            $dept = require_dept_id();
+            json_out(['ok' => true, 'integration' => visual_ivr_integration_catalog($dept)]);
+
+        case 'visual_ivr_db_catalog':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece yetkili sistem yöneticisi'], 403);
+            }
+            $dept = require_dept_id();
+            json_out(['ok' => true, 'database' => visual_ivr_db_catalog($dept)]);
+
+        case 'visual_ivr_db_connection_save':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece yetkili sistem yöneticisi'], 403);
+            }
+            $dept = require_dept_id();
+            try {
+                $connection = visual_ivr_db_connection_save($dept, $_POST);
+            } catch (InvalidArgumentException|JsonException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true, 'connection' => $connection]);
+
+        case 'visual_ivr_db_operation_save':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece yetkili sistem yöneticisi'], 403);
+            }
+            $dept = require_dept_id();
+            try {
+                $operation = visual_ivr_db_operation_save($dept, $_POST);
+            } catch (InvalidArgumentException|JsonException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true, 'operation' => $operation]);
+
+        case 'visual_ivr_db_connection_test':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece yetkili sistem yöneticisi'], 403);
+            }
+            $dept = require_dept_id();
+            try {
+                $result = visual_ivr_db_connection_test(
+                    $dept,
+                    (int) ($_POST['connection_id'] ?? 0)
+                );
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true, 'result' => $result]);
+
+        case 'visual_ivr_db_operation_disable':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece yetkili sistem yöneticisi'], 403);
+            }
+            $dept = require_dept_id();
+            try {
+                visual_ivr_db_operation_disable(
+                    $dept,
+                    (int) ($_POST['operation_id'] ?? 0)
+                );
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true]);
+
+        case 'visual_ivr_asr_catalog':
+            require_dept_id();
+            json_out([
+                'ok' => true,
+                'asr' => [
+                    'configured' => false,
+                    'runtime_supported' => false,
+                    'grammars' => [],
+                    'message' => 'ASR çalışma zamanı bu kurulumda yapılandırılmadı.',
+                ],
+            ]);
+
+        case 'visual_ivr_projects':
+            $dept = require_dept_id();
+            json_out([
+                'ok' => true,
+                'projects' => visual_ivr_projects($dept),
+                'inventory' => visual_ivr_inventory($dept),
+            ]);
+
+        case 'visual_ivr_project_create':
+            $dept = require_dept_id();
+            try {
+                $project = visual_ivr_project_create($dept, (string) ($_POST['name'] ?? ''));
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true, 'project' => $project]);
+
+        case 'visual_ivr_validate':
+            $dept = require_dept_id();
+            $validation = visual_ivr_validate_document(
+                visual_ivr_decode_document((string) ($_POST['document'] ?? $_POST['graph'] ?? '')),
+                visual_ivr_inventory($dept)
+            );
+            json_out(['ok' => true, 'validation' => $validation]);
+
+        case 'visual_ivr_preview':
+            $dept = require_dept_id();
+            $document = visual_ivr_decode_document((string) ($_POST['document'] ?? $_POST['graph'] ?? ''));
+            $validation = visual_ivr_validate_document($document, visual_ivr_inventory($dept));
+            if (!$validation['ok']) {
+                json_out(['ok' => false, 'error' => implode("\n", $validation['errors'])], 422);
+            }
+            $target = (string) ($_POST['target'] ?? '');
+            $asterisk = $target !== ''
+                ? ($target === 'asterisk13' ? 13 : ($target === 'asterisk22' ? 22 : 0))
+                : (int) ($_POST['asterisk_version'] ?? 22);
+            json_out([
+                'ok' => true,
+                'preview' => visual_ivr_compile_document(
+                    $validation['document'],
+                    $dept,
+                    (int) ($_POST['project_id'] ?? 0),
+                    max(1, (int) ($_POST['version_number'] ?? 1)),
+                    $asterisk
+                ),
+            ]);
+
+        case 'visual_ivr_publish':
+            $dept = require_dept_id();
+            if (!visual_ivr_publish_authorized($dept)) {
+                json_out(['ok' => false, 'error' => 'Visual IVR yayınlama yetkisi gerekli'], 403);
+            }
+            try {
+                $publish = visual_ivr_publish_version(
+                    $dept,
+                    (int) ($_POST['project_id'] ?? 0),
+                    (int) ($_POST['version_id'] ?? 0),
+                    (int) ($_POST['asterisk_version'] ?? 22),
+                    (string) ($_POST['target_server'] ?? 'local')
+                );
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out([
+                'ok' => true,
+                'publish' => $publish,
+                'message' => 'Test artifact ve departman IVR rotaları atomik olarak üretildi; Asterisk reload yapılmadı.',
+            ]);
+
+        case 'visual_ivr_publish_rollback':
+            $dept = require_dept_id();
+            if (!visual_ivr_publish_authorized($dept)) {
+                json_out(['ok' => false, 'error' => 'Visual IVR yayınlama yetkisi gerekli'], 403);
+            }
+            try {
+                $rollback = visual_ivr_rollback_publish(
+                    $dept,
+                    (int) ($_POST['publish_id'] ?? 0),
+                    (string) ($_POST['target_server'] ?? 'local')
+                );
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out([
+                'ok' => true,
+                'rollback' => $rollback,
+                'message' => 'Visual IVR departman route stub kayıtları kaldırıldı; Asterisk reload yapılmadı.',
+            ]);
+
+        case 'visual_ivr_project_update':
+            $dept = require_dept_id();
+            try {
+                $project = visual_ivr_project_update(
+                    $dept,
+                    (int) ($_POST['project_id'] ?? 0),
+                    (string) ($_POST['name'] ?? '')
+                );
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true, 'project' => $project]);
+
+        case 'visual_ivr_project_archive':
+            $dept = require_dept_id();
+            visual_ivr_project_archive($dept, (int) ($_POST['project_id'] ?? 0));
+            json_out(['ok' => true]);
+
+        case 'visual_ivr_version_load':
+            $dept = require_dept_id();
+            $versionId = (int) ($_POST['version_id'] ?? 0);
+            json_out([
+                'ok' => true,
+                'result' => visual_ivr_load_document(
+                    $dept,
+                    (int) ($_POST['project_id'] ?? 0),
+                    $versionId > 0 ? $versionId : null
+                ),
+                'inventory' => visual_ivr_inventory($dept),
+            ]);
+
+        case 'visual_ivr_version_save':
+            $dept = require_dept_id();
+            try {
+                $document = visual_ivr_decode_document(
+                    (string) ($_POST['document'] ?? $_POST['graph'] ?? '')
+                );
+                $version = visual_ivr_save_document(
+                    $dept,
+                    (int) ($_POST['project_id'] ?? 0),
+                    $document,
+                    (string) ($_POST['title'] ?? '')
+                );
+            } catch (InvalidArgumentException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out(['ok' => true, 'version' => $version]);
+
         case 'license_import':
             if (!is_super()) {
                 json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
@@ -1123,7 +1346,7 @@ try {
                 ];
             }
             callcenter_execute_batch($statements);
-            $applyResult = apply_to_pbx(true);
+            $applyResult = apply_to_pbx(true, ['feature_codes_save']);
             callcenter_audit_write([
                 'dept_id' => $dept,
                 'username' => substr((string) ($_SESSION['username'] ?? $_SESSION['user'] ?? 'santral-admin'), 0, 160),
@@ -1198,10 +1421,14 @@ try {
                 json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi']);
             }
             $id = ast_sanitize_id((string) ($_POST['id'] ?? ''));
-            if ($id === '' || $id === '*') {
-                json_out(['ok' => false, 'error' => 'Firma kodu zorunlu (harf/rakam)']);
+            if ($id === '*') {
+                json_out(['ok' => false, 'error' => 'Geçersiz firma kodu'], 422);
             }
-            $existing = dept_by_id($id);
+            $existing = $id !== '' ? dept_by_id($id) : null;
+            if ($id !== '' && !$existing) {
+                json_out(['ok' => false, 'error' => 'Düzenlenecek firma bulunamadı'], 404);
+            }
+            $isCreating = $existing === null;
             $panelPass = (string) ($_POST['panel_pass'] ?? '');
             if ($panelPass === '' && $existing) {
                 $panelPass = (string) ($existing['panel_pass'] ?? '');
@@ -1224,23 +1451,36 @@ try {
                 ], 422);
             }
             $extensionLimit = max(0, min(100000, (int) ($_POST['extension_limit'] ?? 0)));
-            $extensionCount = department_extension_count($id);
+            $subscriberLicenseLimit = license_limit('subscribers.extensions', null);
+            if ($subscriberLicenseLimit !== null) {
+                $extensionLimit = $extensionLimit > 0
+                    ? min($extensionLimit, $subscriberLicenseLimit)
+                    : $subscriberLicenseLimit;
+            }
+            $extensionCount = $isCreating ? 0 : department_extension_count($id);
             if ($extensionLimit > 0 && $extensionLimit < $extensionCount) {
                 json_out([
                     'ok' => false,
                     'error' => "Abone limiti mevcut {$extensionCount} aboneden düşük olamaz.",
                 ], 422);
             }
-            store_upsert('departments', [
-                'id' => $id,
-                'code' => $id,
+            $department = [
                 'name' => trim((string) ($_POST['name'] ?? $id)),
                 'record' => !empty($_POST['record']),
                 'cid' => trim((string) ($_POST['cid'] ?? '')),
                 'panel_user' => $panelUser,
                 'panel_pass' => $panelPass,
                 'extension_limit' => $extensionLimit,
-            ], 'id');
+            ];
+            if ($isCreating) {
+                $department = department_create_with_auto_code($department);
+                $id = (string) $department['id'];
+                department_provision_custom_extension_file($id);
+            } else {
+                $department['id'] = $id;
+                $department['code'] = (string) ($existing['code'] ?? $id);
+                store_upsert('departments', $department, 'id');
+            }
             crm_ensure_tenant($id);
             if ($supervisorPassword !== '') {
                 require_once __DIR__ . '/includes/callcenter.php';
@@ -1297,8 +1537,14 @@ try {
         case 'extension_export':
             header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
             $exportRows = scoped('extensions');
+            $exportInboundRows = scoped('inbound');
             foreach ($exportRows as &$exportRow) {
                 unset($exportRow['vm_pin']);
+                $exportRow['did'] = extension_managed_did(
+                    $exportInboundRows,
+                    (string) ($exportRow['dept'] ?? ''),
+                    (string) ($exportRow['exten'] ?? '')
+                );
                 $fallbackType = dest_allowed((string) ($exportRow['fallback_type'] ?? 'hangup'));
                 $exportRow['fallback_type'] = $fallbackType;
                 $exportRow['fallback_export_dest'] = dest_export_value(
@@ -1385,6 +1631,17 @@ try {
             if (!in_array($recordFormat, ['wav', 'gsm', 'ulaw'], true)) {
                 $recordFormat = 'wav';
             }
+            $deptRow = dept_by_id($dept) ?? [];
+            $recordingPolicies = extension_recording_policies_from_post(
+                $_POST,
+                is_array($old) ? $old : null,
+                $deptRow
+            );
+            $recordEnabled = extension_recording_legacy_record(
+                $recordingPolicies,
+                is_array($old) ? $old : null,
+                $deptRow
+            );
             $defaultFallback = extension_default_fallback($dept);
             $fallbackType = dest_allowed((string) ($_POST['fallback_type'] ?? $defaultFallback['type']));
             $fallbackDest = ast_sanitize_id((string) ($_POST['fallback_dest'] ?? $defaultFallback['dest']));
@@ -1509,6 +1766,48 @@ try {
             } catch (InvalidArgumentException $exception) {
                 json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
             }
+            $privacyFlag = static function (string $field, bool $fallback): bool {
+                if (!array_key_exists($field, $_POST)) {
+                    return $fallback;
+                }
+                if (is_array($_POST[$field])) {
+                    json_out(['ok' => false, 'error' => 'Geçersiz gizlilik ayarı'], 422);
+                }
+                $value = strtolower(trim((string) $_POST[$field]));
+                if (!in_array($value, ['', '0', '1', 'false', 'true'], true)) {
+                    json_out(['ok' => false, 'error' => 'Geçersiz gizlilik ayarı'], 422);
+                }
+                return in_array($value, ['1', 'true'], true);
+            };
+            $maskIncomingNumber = $privacyFlag(
+                'mask_incoming_number',
+                !empty($old['mask_incoming_number'])
+            );
+            $maskOutgoingNumber = $privacyFlag(
+                'mask_outgoing_number',
+                !empty($old['mask_outgoing_number'])
+            );
+            $showShortNumbers = $privacyFlag(
+                'show_short_numbers',
+                !is_array($old)
+                    || !array_key_exists('show_short_numbers', $old)
+                    || !empty($old['show_short_numbers'])
+            );
+            $extensionName = trim((string) ($_POST['name'] ?? $exten));
+            $updatedInboundRows = null;
+            if (array_key_exists('did', $_POST)) {
+                try {
+                    $updatedInboundRows = extension_sync_managed_did_rows(
+                        store_read('inbound'),
+                        $dept,
+                        $exten,
+                        (string) $_POST['did'],
+                        $extensionName
+                    );
+                } catch (InvalidArgumentException $exception) {
+                    json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+                }
+            }
             store_upsert('extensions', [
                 'id' => $id,
                 'dept' => $dept,
@@ -1519,7 +1818,7 @@ try {
                 'dahdi_group' => $dahdiGroup,
                 'dahdi_dial' => $dahdiDial,
                 'custom_dial' => $customDial,
-                'name' => trim((string) ($_POST['name'] ?? $exten)),
+                'name' => $extensionName,
                 'password' => $password,
                 'max_contacts' => max(1, (int) ($_POST['max_contacts'] ?? 1)),
                 'codecs' => array_values($codecs),
@@ -1528,8 +1827,14 @@ try {
                 'vm_pin' => $vmPin,
                 'vm_email' => trim((string) ($_POST['vm_email'] ?? '')),
                 'cid_num' => trim((string) ($_POST['cid_num'] ?? '')),
-                'record' => !empty($_POST['record']),
+                'record' => $recordEnabled,
                 'record_format' => $recordFormat,
+                'record_inbound_external' => $recordingPolicies['record_inbound_external'],
+                'record_outbound_external' => $recordingPolicies['record_outbound_external'],
+                'record_inbound_internal' => $recordingPolicies['record_inbound_internal'],
+                'record_outbound_internal' => $recordingPolicies['record_outbound_internal'],
+                'record_on_demand' => $recordingPolicies['record_on_demand'],
+                'record_priority' => $recordingPolicies['record_priority'],
                 'ringtime' => max(8, (int) ($_POST['ringtime'] ?? 30)),
                 'followme' => trim((string) ($_POST['followme'] ?? '')),
                 'fallback_type' => $fallbackType,
@@ -1544,11 +1849,16 @@ try {
                 'outbound_enabled' => $outboundEnabled,
                 'outbound_routes' => $allowedOutboundRoutes,
                 'pickup_groups' => $pickupGroups,
+                'mask_incoming_number' => $maskIncomingNumber,
+                'mask_outgoing_number' => $maskOutgoingNumber,
+                'show_short_numbers' => $showShortNumbers,
             ], 'id');
+            if ($updatedInboundRows !== null) {
+                store_write('inbound', $updatedInboundRows);
+            }
             $applyResult = apply_to_pbx();
             if (!$old) {
                 require_once __DIR__ . '/includes/alarms.php';
-                $extensionName = trim((string) ($_POST['name'] ?? $exten));
                 astera_alarm_emit_event(
                     $dept,
                     'extension_added',
@@ -1567,6 +1877,12 @@ try {
             }
             assert_row_scope($row);
             store_delete('extensions', 'id', $id);
+            store_write('inbound', extension_sync_managed_did_rows(
+                store_read('inbound'),
+                (string) ($row['dept'] ?? ''),
+                (string) ($row['exten'] ?? ''),
+                ''
+            ));
             json_out(array_merge(['ok' => true], apply_to_pbx()));
 
         case 'extension_bulk_delete':
@@ -1602,6 +1918,12 @@ try {
                 static fn($row) => !isset($idIndex[(string) ($row['id'] ?? '')])
             ));
             store_write('extensions', $rows);
+            $inboundRows = array_values(array_filter(
+                store_read('inbound'),
+                static fn(array $route): bool => (string) ($route['managed_by'] ?? '') !== 'extension_did'
+                    || !isset($idIndex[(string) ($route['managed_extension_id'] ?? '')])
+            ));
+            store_write('inbound', $inboundRows);
             json_out(array_merge(['ok' => true, 'deleted' => $deleted], apply_to_pbx()));
 
         case 'extension_bulk_update_features':
@@ -1670,10 +1992,17 @@ try {
             }
             if (in_array('recording', $features, true)) {
                 $recordFormat = strtolower((string) ($_POST['record_format'] ?? 'wav'));
-                $updates['record'] = !empty($_POST['record']);
+                $deptRow = dept_by_id($targetDept) ?? [];
+                $recordingPolicies = extension_recording_policies_from_post($_POST, null, $deptRow);
+                $updates['record'] = extension_recording_legacy_record($recordingPolicies, null, $deptRow);
                 $updates['record_format'] = in_array($recordFormat, ['wav', 'gsm', 'ulaw'], true)
                     ? $recordFormat
                     : 'wav';
+                foreach (extension_recording_policy_fields() as $field) {
+                    $updates[$field] = $recordingPolicies[$field];
+                }
+                $updates['record_on_demand'] = $recordingPolicies['record_on_demand'];
+                $updates['record_priority'] = $recordingPolicies['record_priority'];
             }
             if (in_array('voicemail', $features, true)) {
                 $updates['vm_enabled'] = !empty($_POST['vm_enabled']);
@@ -1749,7 +2078,16 @@ try {
             ))));
             $featureFields = [
                 'outbound' => ['outbound_enabled', 'outbound_routes'],
-                'recording' => ['record', 'record_format'],
+                'recording' => [
+                    'record',
+                    'record_format',
+                    'record_inbound_external',
+                    'record_outbound_external',
+                    'record_inbound_internal',
+                    'record_outbound_internal',
+                    'record_on_demand',
+                    'record_priority',
+                ],
                 'voicemail' => ['vm_enabled'],
                 'routing' => ['ringtime', 'followme', 'fallback_type', 'fallback_dest', 'pickup_groups'],
                 'phone' => ['max_contacts', 'webrtc', 'phone_modes'],
@@ -1833,6 +2171,8 @@ try {
                 'parola' => 'password', 'sifre' => 'password', 'password' => 'password',
                 'abone_turu' => 'technology', 'teknoloji' => 'technology',
                 'technology' => 'technology', 'tur' => 'technology',
+                'did' => 'did', 'gelen_did' => 'did', 'gelen_numara' => 'did',
+                'giden_cid' => 'cid_num', 'cid_num' => 'cid_num',
                 'sip_kullanici' => 'sipuser', 'sipuser' => 'sipuser',
                 'auth_kullanici' => 'authuser', 'authuser' => 'authuser',
                 'dahdi_grup' => 'dahdi_group', 'dahdi_group' => 'dahdi_group',
@@ -1848,6 +2188,13 @@ try {
                 'pickup_gruplari' => 'pickup_groups',
                 'pickup_groups' => 'pickup_groups',
                 'pickupgroup' => 'pickup_groups',
+                'gelen_cagri_numarasini_gizle' => 'mask_incoming_number',
+                'mask_incoming_number' => 'mask_incoming_number',
+                'giden_cagri_numarasini_gizle' => 'mask_outgoing_number',
+                'mask_outgoing_number' => 'mask_outgoing_number',
+                'kisa_numaralari_goster' => 'show_short_numbers',
+                '7_hane_ve_altini_goster' => 'show_short_numbers',
+                'show_short_numbers' => 'show_short_numbers',
                 'cevaplanmazsa_mesgulse_tur' => 'fallback_type',
                 'cevaplanmazsa_mesgulse_hedef' => 'fallback_dest',
                 'fallback_type' => 'fallback_type', 'fallback_dest' => 'fallback_dest',
@@ -1877,6 +2224,8 @@ try {
                 }
             }
             $rows = store_read('extensions');
+            $inboundRows = store_read('inbound');
+            $didRowsChanged = false;
             $rowIndexes = [];
             $existingIds = [];
             $sipOwners = [];
@@ -2032,6 +2381,12 @@ try {
                         'codecs' => ['alaw', 'ulaw'], 'callerid' => $valueOf('name') ?: 'Abone ' . $exten,
                         'vm_enabled' => false, 'vm_pin' => (string) random_int(100000, 999999), 'vm_email' => '',
                         'cid_num' => '', 'record' => false, 'record_format' => 'wav',
+                        'record_inbound_external' => 'dontcare',
+                        'record_outbound_external' => 'dontcare',
+                        'record_inbound_internal' => 'dontcare',
+                        'record_outbound_internal' => 'dontcare',
+                        'record_on_demand' => false,
+                        'record_priority' => 10,
                         'ringtime' => 30, 'followme' => '', 'fallback_type' => $defaultFallback['type'],
                         'fallback_dest' => $defaultFallback['dest'], 'dtmf' => 'rfc4733', 'language' => 'tr',
                         'transport' => 'udp', 'qualify' => 60, 'webrtc' => false,
@@ -2039,6 +2394,9 @@ try {
                         'crm_trigger' => 'disabled',
                         'outbound_enabled' => false,
                         'pickup_groups' => [1],
+                        'mask_incoming_number' => false,
+                        'mask_outgoing_number' => false,
+                        'show_short_numbers' => true,
                     ];
                     $created++;
                 } else {
@@ -2075,6 +2433,24 @@ try {
                 }
                 if (isset($columns['record'])) {
                     $row['record'] = $booleanValue($valueOf('record'));
+                }
+                if (isset($columns['cid_num'])) {
+                    $cidNumber = trim($valueOf('cid_num'));
+                    if (strlen($cidNumber) > 1 && $cidNumber[0] === "'" && str_contains('=+-@', $cidNumber[1])) {
+                        $cidNumber = substr($cidNumber, 1);
+                    }
+                    $row['cid_num'] = $cidNumber;
+                }
+                if (isset($columns['mask_incoming_number'])) {
+                    $row['mask_incoming_number'] = $booleanValue($valueOf('mask_incoming_number'));
+                }
+                if (isset($columns['mask_outgoing_number'])) {
+                    $row['mask_outgoing_number'] = $booleanValue($valueOf('mask_outgoing_number'));
+                }
+                if (isset($columns['show_short_numbers'])) {
+                    $row['show_short_numbers'] = $booleanValue($valueOf('show_short_numbers'));
+                } elseif (!array_key_exists('show_short_numbers', $row)) {
+                    $row['show_short_numbers'] = true;
                 }
                 if (isset($columns['fallback_type']) || isset($columns['fallback_dest'])) {
                     $submittedFallbackType = $normalizeHeader($valueOf('fallback_type'));
@@ -2138,6 +2514,21 @@ try {
                 } elseif (!isset($row['pickup_groups'])) {
                     $row['pickup_groups'] = [1];
                 }
+                if (isset($columns['did'])) {
+                    try {
+                        $inboundRows = extension_sync_managed_did_rows(
+                            $inboundRows,
+                            $dept,
+                            $exten,
+                            $valueOf('did'),
+                            (string) ($row['name'] ?? $exten)
+                        );
+                        $didRowsChanged = true;
+                    } catch (InvalidArgumentException $exception) {
+                        $errors[] = "{$lineNumber}. satır: " . $exception->getMessage();
+                        continue;
+                    }
+                }
                 if ($existingPosition === null) {
                     $rowIndexes[$id] = count($rows);
                     $rows[] = $row;
@@ -2162,6 +2553,9 @@ try {
             }
             assert_extension_capacity($dept, $created);
             store_write('extensions', $rows);
+            if ($didRowsChanged) {
+                store_write('inbound', $inboundRows);
+            }
             json_out(array_merge([
                 'ok' => true, 'created' => $created, 'updated' => $updated, 'skipped' => $skipped,
             ], apply_to_pbx()));
@@ -2627,7 +3021,7 @@ try {
                 pbx_cli('pjsip send unregister ' . $id);
             }
             store_delete('trunks', 'id', $id);
-            json_out(array_merge(['ok' => true], apply_to_pbx(true)));
+            json_out(array_merge(['ok' => true], apply_to_pbx(true, ['trunk_delete'])));
 
         case 'outbound_save':
             $dept = require_dept_id();
@@ -2810,12 +3204,14 @@ try {
 
         case 'queue_save':
             $dept = require_dept_id();
-            $local = ast_sanitize_id((string) ($_POST['id'] ?? ''));
-            if ($local === '') {
-                json_out(['ok' => false, 'error' => 'Kuyruk kimliği zorunlu']);
+            $postedId = ast_sanitize_id((string) ($_POST['id'] ?? ''));
+            $oldQueue = $postedId !== '' ? find_by('queues', 'id', $postedId) : null;
+            if (!$oldQueue && $postedId !== '') {
+                $oldQueue = find_by('queues', 'id', $dept . '-' . $postedId);
             }
-            $id = str_starts_with($local, $dept . '-') ? $local : ($dept . '-' . $local);
-            $oldQueue = find_by('queues', 'id', $id);
+            if ($oldQueue) {
+                assert_row_scope($oldQueue);
+            }
             if (!$oldQueue) {
                 try {
                     license_assert_scoped_capacity('callcenter.queues', 1, $dept);
@@ -2823,15 +3219,33 @@ try {
                     json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
                 }
             }
-            $exten = preg_replace('/\D/', '', (string) ($_POST['exten'] ?? '')) ?? '';
-            if ($exten === '') {
+            $postedQueueNumber = trim((string) ($_POST['exten'] ?? ''));
+            if ($oldQueue) {
                 $exten = preg_replace('/\D/', '', (string) ($oldQueue['exten'] ?? '')) ?? '';
+            } elseif (preg_match('/^[0-9]{2,10}$/D', $postedQueueNumber) === 1) {
+                $exten = $postedQueueNumber;
+            } else {
+                json_out(['ok' => false, 'error' => 'Kuyruk numarası 2-10 haneli rakam olmalıdır'], 422);
             }
-            if ($exten === '') {
-                $exten = next_available_dial_code($dept, 8000, 8499);
+            $tenantCode = preg_replace('/\D/', '', dept_code_of($dept)) ?? '';
+            if ($tenantCode === '') {
+                json_out(['ok' => false, 'error' => 'Tenant kalıcı kodu bulunamadı'], 422);
             }
-            if ($exten === '') {
-                json_out(['ok' => false, 'error' => '8000-8499 aralığında kullanılabilir kuyruk numarası kalmadı'], 422);
+            $id = $oldQueue
+                ? (string) $oldQueue['id']
+                : ast_sanitize_id($tenantCode . $exten);
+            if (!$oldQueue && find_by('queues', 'id', $id)) {
+                json_out(['ok' => false, 'error' => $id . ' kuyruk kimliği zaten kullanılıyor'], 422);
+            }
+            foreach (store_read('queues') as $registeredQueue) {
+                if ((string) ($registeredQueue['dept'] ?? '') === $dept
+                    && (string) ($registeredQueue['exten'] ?? '') === $exten
+                    && (string) ($registeredQueue['id'] ?? '') !== $id) {
+                    json_out([
+                        'ok' => false,
+                        'error' => $exten . ' kuyruk numarası zaten kayıtlı',
+                    ], 422);
+                }
             }
             $usages = dial_code_usages($dept, $exten, 'queues', $id);
             if ($usages) {
@@ -2841,18 +3255,21 @@ try {
             if (!is_array($members)) {
                 $members = array_filter(array_map('trim', explode(',', (string) $members)));
             }
-            $members = array_values(array_unique(array_filter(array_map(
-                static fn($member) => normalize_group_member((string) $member),
-                $members
-            ))));
+            $normalizedMembers = [];
             foreach ($members as $member) {
-                if (!group_member_is_external($member) && find_ext($dept, $member) === null) {
+                $rawMember = trim((string) $member);
+                if (preg_match('/^(?:[0-9]{2,20}|[0-9]{7,20}#)$/D', $rawMember) !== 1) {
                     json_out([
                         'ok' => false,
-                        'error' => 'Kuyruk üyesi geçersiz veya bu firmada kayıtlı değil: ' . $member,
+                        'error' => 'Kuyruk üyesi yalnız rakam veya dış numara için sonda # içerebilir: ' . $rawMember,
                     ], 422);
                 }
+                $normalizedMember = normalize_group_member($rawMember);
+                if ($normalizedMember !== '') {
+                    $normalizedMembers[] = $normalizedMember;
+                }
             }
+            $members = array_values(array_unique($normalizedMembers));
             $postedPenalties = json_decode((string) ($_POST['member_penalties_json'] ?? '[]'), true);
             $penaltyByMember = [];
             if (is_array($postedPenalties)) {
@@ -2961,7 +3378,7 @@ try {
             store_upsert('queues', [
                 'id' => $id,
                 'dept' => $dept,
-                'name' => trim((string) ($_POST['name'] ?? $local)),
+                'name' => trim((string) ($_POST['name'] ?? ('Kuyruk ' . $exten))),
                 'language' => ast_sanitize_id((string) ($_POST['language'] ?? 'tr')) ?: 'tr',
                 'record' => !empty($_POST['record']),
                 'record_format' => $recordFormat,
@@ -3074,10 +3491,10 @@ try {
 
         case 'ringgroup_save':
             $dept = require_dept_id();
-            $local = ast_sanitize_id((string) ($_POST['id'] ?? ''));
-            $existing = $local !== '' ? find_by('ringgroups', 'id', $local) : null;
-            if (!$existing && $local !== '' && !str_starts_with($local, $dept . '-')) {
-                $existing = find_by('ringgroups', 'id', $dept . '-' . $local);
+            $postedId = ast_sanitize_id((string) ($_POST['id'] ?? ''));
+            $existing = $postedId !== '' ? find_by('ringgroups', 'id', $postedId) : null;
+            if (!$existing && $postedId !== '' && !str_starts_with($postedId, $dept . '-')) {
+                $existing = find_by('ringgroups', 'id', $dept . '-' . $postedId);
             }
             if ($existing) {
                 assert_row_scope($existing);
@@ -3090,19 +3507,37 @@ try {
                     json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
                 }
             }
-            $exten = preg_replace('/\D/', '', (string) ($existing['exten'] ?? '')) ?? '';
-            if ($exten === '') {
-                $exten = next_available_dial_code($dept, 8600, 9999);
+            $postedRingNumber = trim((string) ($_POST['exten'] ?? ''));
+            if ($existing) {
+                $exten = preg_replace('/\D/', '', (string) ($existing['exten'] ?? '')) ?? '';
+            } elseif (preg_match('/^[0-9]{2,10}$/D', $postedRingNumber) === 1) {
+                $exten = $postedRingNumber;
+            } else {
+                json_out(['ok' => false, 'error' => 'Ring grup numarası 2-10 haneli rakam olmalıdır'], 422);
             }
-            if ($exten === '') {
-                json_out(['ok' => false, 'error' => '8600-9999 aralığında kullanılabilir ring grup numarası kalmadı'], 422);
+            $tenantCode = preg_replace('/\D/', '', dept_code_of($dept)) ?? '';
+            if ($tenantCode === '') {
+                json_out(['ok' => false, 'error' => 'Tenant kalıcı kodu bulunamadı'], 422);
+            }
+            if ($id === '') {
+                $id = ast_sanitize_id($tenantCode . $exten);
+            }
+            if (!$existing && find_by('ringgroups', 'id', $id)) {
+                json_out(['ok' => false, 'error' => $id . ' ring grup kimliği zaten kullanılıyor'], 422);
+            }
+            foreach (store_read('ringgroups') as $registeredGroup) {
+                if ((string) ($registeredGroup['dept'] ?? '') === $dept
+                    && (string) ($registeredGroup['exten'] ?? '') === $exten
+                    && (string) ($registeredGroup['id'] ?? '') !== $id) {
+                    json_out([
+                        'ok' => false,
+                        'error' => $exten . ' ring grup numarası zaten kayıtlı',
+                    ], 422);
+                }
             }
             $usages = dial_code_usages($dept, $exten, 'ringgroups', $id);
             if ($usages) {
                 json_out(['ok' => false, 'error' => $exten . ' kodu kullanılıyor: ' . implode(', ', $usages)], 422);
-            }
-            if ($id === '') {
-                $id = $dept . '-ringgroup-' . $exten;
             }
             $members = $_POST['members'] ?? [];
             if (!is_array($members)) {
@@ -3207,7 +3642,52 @@ try {
             json_out(array_merge(['ok' => true], apply_to_pbx()));
 
         case 'recordings':
+            if (!panel_user_can_listen_recordings()) {
+                json_out(['ok' => false, 'error' => 'Ses kaydı dinleme yetkiniz yok'], 403);
+            }
             json_out(['ok' => true, 'files' => pbx_recordings(current_dept_id())]);
+
+        case 'visual_ivr_open':
+            $dept = require_dept_id();
+            $projectId = (int) ($_POST['project_id'] ?? 0);
+            $versionId = (int) ($_POST['version_id'] ?? 0);
+            $contextKey = trim((string) ($_POST['context_key'] ?? ''));
+            if ($contextKey !== '' && preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $contextKey) !== 1) {
+                throw new InvalidArgumentException('Context kimliği geçersiz');
+            }
+            $versions = visual_ivr_versions($dept, $projectId);
+            $document = $versions
+                ? visual_ivr_load_document($dept, $projectId, $versionId > 0 ? $versionId : null)
+                : null;
+            if ($contextKey !== '') {
+                $authorized = $document && array_filter(
+                    $document['document']['contexts'] ?? [],
+                    static fn(array $context): bool => ($context['key'] ?? '') === $contextKey
+                );
+                if (!$authorized) {
+                    throw new RuntimeException('Context bu tenant/proje sürümünde bulunamadı');
+                }
+            }
+            json_out([
+                'ok' => true,
+                'document' => $document,
+                'versions' => $versions,
+                'inventory' => visual_ivr_inventory($dept),
+            ]);
+
+        case 'visual_ivr_versions':
+            $dept = require_dept_id();
+            json_out(['ok' => true, 'versions' => visual_ivr_versions($dept, (int) ($_POST['project_id'] ?? 0))]);
+
+        case 'visual_ivr_save':
+            $dept = require_dept_id();
+            $result = visual_ivr_save_document(
+                $dept,
+                (int) ($_POST['project_id'] ?? 0),
+                visual_ivr_decode_document((string) ($_POST['document'] ?? $_POST['graph'] ?? '')),
+                (string) ($_POST['title'] ?? '')
+            );
+            json_out(['ok' => true, 'version' => $result, 'message' => 'Yeni değişmez sürüm kaydedildi']);
 
         case 'ivr_save':
             $dept = require_dept_id();
@@ -3538,10 +4018,13 @@ try {
             $dept = require_dept_id();
             $start = (int) ($_POST['start'] ?? 0);
             $end = (int) ($_POST['end'] ?? 0);
-            $technology = strtolower(trim((string) ($_POST['technology'] ?? 'pjsip')));
-            if (!in_array($technology, ['pjsip', 'dahdi', 'custom'], true)) {
+            $requestedTechnology = strtolower(trim((string) ($_POST['technology'] ?? 'pjsip')));
+            if (!in_array($requestedTechnology, ['pjsip', 'dahdi', 'custom', 'alcatel_ip'], true)) {
                 json_out(['ok' => false, 'error' => 'Geçersiz abone bağlantı türü'], 422);
             }
+            $alcatelIp = $requestedTechnology === 'alcatel_ip';
+            $technology = $alcatelIp ? 'custom' : $requestedTechnology;
+            $authSameAsSip = !empty($_POST['auth_same_as_sip']);
             $pass = trim((string) ($_POST['password'] ?? ''));
             if ($start < 100 || $end < $start || ($end - $start + 1) > 50) {
                 json_out(['ok' => false, 'error' => 'Aralık 100+ ve en fazla 50 dahili']);
@@ -3565,6 +4048,21 @@ try {
                 }
             }
             $customTemplate = trim((string) ($_POST['custom_dial_template'] ?? ''));
+            if ($alcatelIp) {
+                $customTrunkId = trim((string) ($_POST['custom_trunk_id'] ?? ''));
+                $customTrunk = find_by('trunks', 'id', $customTrunkId);
+                if (
+                    $customTrunkId === ''
+                    || !$customTrunk
+                    || (string) ($customTrunk['dept'] ?? '') !== $dept
+                ) {
+                    json_out(['ok' => false, 'error' => 'Geçerli bir Alcatel-IP trunk seçin'], 422);
+                }
+                if (preg_match('/^[A-Za-z][A-Za-z0-9_.-]{0,79}$/D', $customTrunkId) !== 1) {
+                    json_out(['ok' => false, 'error' => 'Trunk kimliği custom kanal için uygun değil'], 422);
+                }
+                $customTemplate = 'PJSIP/{exten}@' . $customTrunkId;
+            }
             if (
                 $technology === 'custom'
                 && !str_contains($customTemplate, '{exten}')
@@ -3603,9 +4101,19 @@ try {
                 $auth = '';
                 if ($technology === 'pjsip') {
                     $sip = pick_sip_user($dept, $exten, $exten);
-                    do {
-                        $auth = bin2hex(random_bytes(6));
-                    } while (isset($existingAuthUsers[$auth]));
+                    if ($authSameAsSip) {
+                        if (isset($existingAuthUsers[$sip])) {
+                            json_out([
+                                'ok' => false,
+                                'error' => 'Auth kullanıcısı zaten kayıtlı: ' . $sip,
+                            ], 422);
+                        }
+                        $auth = $sip;
+                    } else {
+                        do {
+                            $auth = bin2hex(random_bytes(6));
+                        } while (isset($existingAuthUsers[$auth]));
+                    }
                     $existingAuthUsers[$auth] = true;
                 }
                 $customDial = $technology === 'custom'
@@ -3880,6 +4388,7 @@ try {
             } catch (InvalidArgumentException $exception) {
                 json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
             }
+            store_request_mark_changed('custom_contexts');
             json_out(array_merge(['ok' => true], apply_to_pbx()));
 
         case 'custom_context_delete':
@@ -3895,6 +4404,7 @@ try {
                 json_out(['ok' => false, 'error' => 'Özel context bulunamadı'], 404);
             }
             custom_context_delete($dept, $contextId);
+            store_request_mark_changed('custom_contexts');
             json_out(array_merge(['ok' => true], apply_to_pbx()));
 
         case 'sound_list':
@@ -4123,6 +4633,113 @@ try {
                 'message' => 'NTP eşitlemesi yeniden başlatıldı',
                 'result' => ntp_sync_now(),
             ]);
+
+        case 'ntp_manual_time_apply':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
+            }
+            $systemTime = (string) ($_POST['system_time'] ?? '');
+            $result = ntp_set_manual_time($systemTime);
+            json_out([
+                'ok' => true,
+                'message' => 'Sistem saati güncellendi; otomatik NTP eşitlemesi kapatıldı',
+                'result' => $result,
+            ]);
+
+        case 'ntp_timezone_apply':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
+            }
+            $timezone = (string) ($_POST['timezone'] ?? '');
+            $pgBefore = ntp_postgres_timezone();
+            $pgNeedsSetup = ntp_postgres_timezone_needs_setup($pgBefore);
+            $applyPostgresql = array_key_exists('apply_postgresql', $_POST)
+                ? backup_bool($_POST['apply_postgresql'] ?? '')
+                : $pgNeedsSetup;
+            $applyAsterisk = array_key_exists('apply_asterisk', $_POST)
+                ? backup_bool($_POST['apply_asterisk'] ?? '')
+                : $pgNeedsSetup;
+            try {
+                $result = ntp_set_timezone($timezone, $applyPostgresql, $applyAsterisk);
+            } catch (RuntimeException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            $parts = ['Sistem saat dilimi güncellendi'];
+            if (!empty($result['applied_postgresql'])) {
+                $parts[] = 'PostgreSQL eşitlendi';
+            }
+            if (!empty($result['applied_asterisk'])) {
+                $parts[] = 'Asterisk yeniden başlatıldı';
+            }
+            json_out([
+                'ok' => true,
+                'message' => implode(' · ', $parts),
+                'result' => $result,
+            ]);
+
+        case 'report_schedule_save':
+            require_once __DIR__ . '/includes/report_mail.php';
+            $deptId = (string) (current_dept_id() ?? '');
+            if ($deptId === '') {
+                json_out(['ok' => false, 'error' => 'Firma seçimi gerekli'], 422);
+            }
+            $scheduleId = (int) ($_POST['schedule_id'] ?? 0);
+            try {
+                $values = report_mail_parse_schedule_post($_POST);
+                $savedId = report_mail_save_schedule($deptId, $values, $scheduleId);
+            } catch (RuntimeException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out([
+                'ok' => true,
+                'message' => $scheduleId > 0 ? 'Rapor görevi güncellendi' : 'Rapor görevi oluşturuldu',
+                'schedule_id' => $savedId,
+            ]);
+
+        case 'report_schedule_delete':
+            require_once __DIR__ . '/includes/report_mail.php';
+            $deptId = (string) (current_dept_id() ?? '');
+            $scheduleId = (int) ($_POST['schedule_id'] ?? 0);
+            if ($deptId === '' || $scheduleId <= 0) {
+                json_out(['ok' => false, 'error' => 'Geçersiz görev'], 422);
+            }
+            if (!report_mail_schedule($scheduleId, $deptId)) {
+                json_out(['ok' => false, 'error' => 'Görev bulunamadı'], 404);
+            }
+            report_mail_delete_schedule($scheduleId, $deptId);
+            json_out(['ok' => true, 'message' => 'Rapor görevi silindi']);
+
+        case 'report_schedule_run':
+            require_once __DIR__ . '/includes/report_mail.php';
+            $deptId = (string) (current_dept_id() ?? '');
+            $scheduleId = (int) ($_POST['schedule_id'] ?? 0);
+            if ($deptId === '' || $scheduleId <= 0) {
+                json_out(['ok' => false, 'error' => 'Geçersiz görev'], 422);
+            }
+            $schedule = report_mail_schedule($scheduleId, $deptId);
+            if (!$schedule) {
+                json_out(['ok' => false, 'error' => 'Görev bulunamadı'], 404);
+            }
+            try {
+                $runId = report_mail_execute($schedule, true);
+            } catch (Throwable $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            report_mail_touch_next_run($scheduleId, $schedule);
+            $deliveries = report_mail_run_deliveries($runId);
+            $message = report_mail_format_run_message($runId);
+            $sentCount = count(array_filter(
+                $deliveries,
+                static fn(array $row): bool => (string) ($row['status'] ?? '') === 'sent'
+            ));
+            $ok = $sentCount > 0;
+            json_out([
+                'ok' => $ok,
+                'message' => $message,
+                'error' => $ok ? null : $message,
+                'run_id' => $runId,
+                'deliveries' => $deliveries,
+            ], $ok ? 200 : 422);
 
         case 'network_route_save':
             $route = network_posted_route();
@@ -4386,8 +5003,22 @@ try {
                 json_out(['ok' => false, 'error' => 'En az bir SIP operatörü veya telefon ağı gereklidir'], 422);
             }
             $publicWeb = !empty($_POST['public_web']);
+            $earlyTrustArgs = [
+                '/usr/bin/python3',
+                __DIR__ . '/bin/configure_ufw_early_trust.py',
+            ];
+            foreach ($management as $network) {
+                $earlyTrustArgs[] = '--management';
+                $earlyTrustArgs[] = $network;
+            }
+            foreach ($sipNetworks as $network) {
+                $earlyTrustArgs[] = '--sip';
+                $earlyTrustArgs[] = $network;
+            }
+            $earlyTrustCommand = implode(' ', array_map('escapeshellarg', $earlyTrustArgs));
             $commands = [
                 'set -e',
+                $earlyTrustCommand,
                 'ufw --force reset',
                 'ufw default deny incoming',
                 'ufw default allow outgoing',
@@ -4399,7 +5030,7 @@ try {
 { printf '%s\n' 22 45555; sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; } | sort -un | while IFS= read -r ssh_port; do case "$ssh_port" in ''|*[!0-9]*) continue ;; esac; ufw allow "$ssh_port/tcp" comment astera-ssh; done
 SH;
             $commands[] = <<<'SH'
-for interface in $(ip -o -4 route show default | awk '{for (i=1; i<=NF; i++) if ($i == "dev") print $(i+1)}' | sort -u); do ip -o -4 route show proto kernel scope link dev "$interface"; done | awk '$1 ~ /^10\./ || $1 ~ /^192\.168\./ || $1 ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ {print $1}' | sort -u | while IFS= read -r network; do ufw allow from "$network" comment astera-local-network; done
+ip -o -4 route show proto kernel scope link | awk '$1 ~ /^10\./ || $1 ~ /^192\.168\./ || $1 ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ {print $1}' | sort -u | while IFS= read -r network; do ufw allow from "$network" comment astera-local-network; done
 SH;
             if ($publicWeb) {
                 $commands[] = 'ufw allow 443/tcp comment astera-https';

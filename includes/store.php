@@ -141,6 +141,7 @@ function store_write(string $name, array $data): void
     }
     store_local_write($name, $data);
     @unlink(DATA_PATH . DIRECTORY_SEPARATOR . '.database-write-pending');
+    store_refresh_yealink_phonebook($name);
 }
 
 function store_local_write(string $name, array $data): void
@@ -192,6 +193,7 @@ function store_upsert(string $name, array $item, string $key): array
         pbx_relational_upsert_row($name, $rows[$position], $position);
         store_local_write($name, $rows);
         @unlink(DATA_PATH . DIRECTORY_SEPARATOR . '.database-write-pending');
+        store_refresh_yealink_phonebook($name);
     } else {
         store_write($name, $rows);
     }
@@ -219,10 +221,29 @@ function store_append_rows(
         pbx_relational_insert_rows($name, $newRows, $startPosition);
         store_local_write($name, $allRows);
         @unlink(DATA_PATH . DIRECTORY_SEPARATOR . '.database-write-pending');
+        store_refresh_yealink_phonebook($name);
     } else {
         store_write($name, $allRows);
     }
     return $allRows;
+}
+
+function store_refresh_yealink_phonebook(string $name): void
+{
+    if ($name !== 'extensions') {
+        return;
+    }
+    $phonebook = __DIR__ . DIRECTORY_SEPARATOR . 'yealink_phonebook.php';
+    if (!is_file($phonebook)) {
+        return;
+    }
+    require_once __DIR__ . DIRECTORY_SEPARATOR . 'tenant.php';
+    require_once $phonebook;
+    try {
+        yealink_phonebook_publish_files();
+    } catch (Throwable) {
+        // Rehber dosyası yazımı panel işlemini engellememeli.
+    }
 }
 
 function store_delete(string $name, string $key, string $value): array

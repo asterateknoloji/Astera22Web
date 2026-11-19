@@ -108,8 +108,13 @@ function astera_alarm_smtp_command($socket, string $command, array $expected): s
     return $response;
 }
 
-function astera_alarm_send_email(array $smtp, array $recipients, string $subject, string $html): void
-{
+function astera_alarm_send_email(
+    array $smtp,
+    array $recipients,
+    string $subject,
+    string $html,
+    array $attachments = []
+): void {
     if (!$recipients) throw new RuntimeException('Aktif alarm e-posta alıcısı yok.');
     $host = trim((string) ($smtp['smtp_host'] ?? ''));
     $port = (int) ($smtp['smtp_port'] ?? 587);
@@ -184,16 +189,50 @@ function astera_alarm_send_email(array $smtp, array $recipients, string $subject
             astera_alarm_smtp_command($socket, 'RCPT TO:<' . $recipient . '>', [250, 251]);
         }
         astera_alarm_smtp_command($socket, 'DATA', [354]);
-        $headers = [
-            'Date: ' . date(DATE_RFC2822),
-            'From: ' . sprintf('"%s" <%s>', addcslashes((string) ($smtp['from_name'] ?? 'Astera PBX'), '"\\'), $fromEmail),
-            'To: ' . implode(', ', $recipients),
-            'Subject: =?UTF-8?B?' . base64_encode($subject) . '?=',
-            'MIME-Version: 1.0',
-            'Content-Type: text/html; charset=UTF-8',
-            'Content-Transfer-Encoding: base64',
-        ];
-        $body = implode("\r\n", str_split(base64_encode($html), 76));
+        $dateHeader = 'Date: ' . date(DATE_RFC2822);
+        $fromHeader = 'From: ' . sprintf(
+            '"%s" <%s>',
+            addcslashes((string) ($smtp['from_name'] ?? 'Astera PBX'), '"\\'),
+            $fromEmail
+        );
+        $toHeader = 'To: ' . implode(', ', $recipients);
+        $subjectHeader = 'Subject: =?UTF-8?B?' . base64_encode($subject) . '?=';
+        $mimeHeader = 'MIME-Version: 1.0';
+        if ($attachments) {
+            $mixedBoundary = 'astera-mixed-' . bin2hex(random_bytes(8));
+            $headers = [$dateHeader, $fromHeader, $toHeader, $subjectHeader, $mimeHeader];
+            $headers[] = 'Content-Type: multipart/mixed; boundary="' . $mixedBoundary . '"';
+            $parts = [];
+            $parts[] = '--' . $mixedBoundary;
+            $parts[] = 'Content-Type: text/html; charset=UTF-8';
+            $parts[] = 'Content-Transfer-Encoding: base64';
+            $parts[] = '';
+            $parts[] = implode("\r\n", str_split(base64_encode($html), 76));
+            foreach ($attachments as $attachment) {
+                $filename = (string) ($attachment['filename'] ?? 'rapor.bin');
+                $mime = (string) ($attachment['mime'] ?? 'application/octet-stream');
+                $content = (string) ($attachment['content'] ?? '');
+                $parts[] = '--' . $mixedBoundary;
+                $parts[] = 'Content-Type: ' . $mime . '; name="' . addcslashes($filename, '"\\') . '"';
+                $parts[] = 'Content-Disposition: attachment; filename="' . addcslashes($filename, '"\\') . '"';
+                $parts[] = 'Content-Transfer-Encoding: base64';
+                $parts[] = '';
+                $parts[] = implode("\r\n", str_split(base64_encode($content), 76));
+            }
+            $parts[] = '--' . $mixedBoundary . '--';
+            $body = implode("\r\n", $parts);
+        } else {
+            $headers = [
+                $dateHeader,
+                $fromHeader,
+                $toHeader,
+                $subjectHeader,
+                $mimeHeader,
+                'Content-Type: text/html; charset=UTF-8',
+                'Content-Transfer-Encoding: base64',
+            ];
+            $body = implode("\r\n", str_split(base64_encode($html), 76));
+        }
         astera_alarm_smtp_command($socket, implode("\r\n", $headers) . "\r\n\r\n" . $body . "\r\n.", [250]);
         astera_alarm_smtp_command($socket, 'QUIT', [221]);
     } finally {

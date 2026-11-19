@@ -12,16 +12,50 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $user = trim((string) ($_POST['user'] ?? ''));
     $pass = (string) ($_POST['pass'] ?? '');
     if ($user === WEB_USER && $pass === WEB_PASS) {
+        session_regenerate_id(true);
         $_SESSION['user'] = $user;
+        unset(
+            $_SESSION['panel_user_id'],
+            $_SESSION['panel_user_role'],
+            $_SESSION['panel_user_pages'],
+            $_SESSION['panel_can_listen_recordings'],
+            $_SESSION['panel_extension_scope'],
+            $_SESSION['panel_extension_ids']
+        );
         unset($_SESSION['user_dept']);
         $_SESSION['dept'] = '*';
+        redirect('index.php');
+    }
+    $panelUser = panel_user_find_by_username($user);
+    if ($panelUser && !empty($panelUser['active'])
+        && password_verify($pass, (string) $panelUser['password_hash'])
+    ) {
+        session_regenerate_id(true);
+        $_SESSION['user'] = (string) $panelUser['username'];
+        $_SESSION['panel_user_id'] = (int) $panelUser['user_id'];
+        $_SESSION['panel_user_role'] = (string) $panelUser['role_code'];
+        $_SESSION['panel_user_pages'] = panel_user_permissions((int) $panelUser['user_id']);
+        $_SESSION['panel_can_listen_recordings'] = !empty($panelUser['can_listen_recordings']);
+        $_SESSION['panel_extension_scope'] = (string) ($panelUser['extension_scope'] ?? 'all');
+        $_SESSION['panel_extension_ids'] = panel_user_extension_ids((int) $panelUser['user_id']);
+        $_SESSION['user_dept'] = (string) $panelUser['dept_id'];
+        $_SESSION['dept'] = (string) $panelUser['dept_id'];
         redirect('index.php');
     }
     foreach (departments() as $dept) {
         $pu = trim((string) ($dept['panel_user'] ?? ''));
         $pp = (string) ($dept['panel_pass'] ?? '');
         if ($pu !== '' && $pp !== '' && $pu === $user && $pp === $pass) {
+            session_regenerate_id(true);
             $_SESSION['user'] = $user;
+            unset(
+                $_SESSION['panel_user_id'],
+                $_SESSION['panel_user_role'],
+                $_SESSION['panel_user_pages'],
+                $_SESSION['panel_can_listen_recordings'],
+                $_SESSION['panel_extension_scope'],
+                $_SESSION['panel_extension_ids']
+            );
             $_SESSION['user_dept'] = $dept['id'];
             $_SESSION['dept'] = $dept['id'];
             redirect('index.php');

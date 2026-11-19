@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../includes/report_period.php';
+require_once __DIR__ . '/../includes/report_schedule_ui.php';
 
 $filters = report_period_filters($_GET);
 $validDate = static fn(string $value): bool =>
@@ -166,6 +167,7 @@ $reasonFor = static function (array $row): string {
         PostgreSQL kuyruk olayları ve e-posta teslim kayıtları birlikte gösterilir.
         Toplam <?= $totalCount ?> kaçan çağrı · Hazırlama <?= e(number_format($reportDuration, 3, ',', '.')) ?> sn.
     </p>
+    <?php render_report_email_task_button('queue_missed', 'Kuyruk kaçan çağrılar e-postası'); ?>
     <button class="btn sm" type="button" onclick="location.reload()">Yenile</button>
 </div>
 
@@ -248,3 +250,4 @@ $reasonFor = static function (array $row): string {
         <a class="btn" href="index.php?<?= e(http_build_query($nextQuery)) ?>">Sonraki <?= $pageSize ?> kayıt</a>
     </div>
 <?php endif; ?>
+<?php render_report_email_task_assets(); ?>

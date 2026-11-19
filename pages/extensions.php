@@ -1,10 +1,26 @@
 <?php
+require_once dirname(__DIR__) . '/includes/extension_did.php';
+
 $rows = scoped('extensions');
+$allowedExtensionIds = panel_user_allowed_extension_ids();
+if ($allowedExtensionIds !== null) {
+    $allowedExtensionIndex = array_flip($allowedExtensionIds);
+    $rows = array_values(array_filter(
+        $rows,
+        static fn(array $row): bool => isset($allowedExtensionIndex[(string) ($row['id'] ?? '')])
+    ));
+}
+$inboundRows = scoped('inbound');
 $outboundRoutes = scoped('outbound');
 $priSpans = scoped('pri_spans');
-$clientRows = array_map(static function (array $row): array {
+$clientRows = array_map(static function (array $row) use ($inboundRows): array {
     unset($row['password'], $row['vm_pin']);
     $row['pickup_groups'] = extension_pickup_groups($row['pickup_groups'] ?? [1]);
+    $row['did'] = extension_managed_did(
+        $inboundRows,
+        (string) ($row['dept'] ?? ''),
+        (string) ($row['exten'] ?? '')
+    );
     return $row;
 }, $rows);
 $clientOutboundRoutes = array_map(static fn(array $route): array => [

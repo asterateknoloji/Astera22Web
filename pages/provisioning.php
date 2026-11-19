@@ -32,7 +32,18 @@ $clientExtensions = array_map(static fn(array $extension): array => [
     'name' => (string) ($extension['name'] ?? ''),
 ], $extensions);
 $vendorLabels = ['yealink' => 'Yealink', 'grandstream' => 'Grandstream', 'gigaset' => 'Gigaset'];
+$requestHost = preg_replace('/:\d+$/', '', trim((string) ($_SERVER['HTTP_HOST'] ?? '')));
+$provisionHost = $requestHost !== '' && $requestHost !== 'localhost'
+    ? $requestHost
+    : PBX_HOST;
 $baseUrl = 'http://' . PBX_HOST . '/provision/';
+$phonebookUrl = 'http://' . $provisionHost . '/rehber/rehber.xml';
+$deptPhonebookUrl = null;
+$activeDeptId = current_dept_id();
+if ($activeDeptId !== null && $activeDeptId !== '') {
+    $deptPhonebookUrl = 'http://' . $provisionHost . '/rehber/'
+        . rawurlencode(dept_code_of($activeDeptId)) . '/rehber.xml';
+}
 ?>
 <article class="card provisioning-intro">
     <div>
@@ -70,6 +81,34 @@ $baseUrl = 'http://' . PBX_HOST . '/provision/';
         </div>
     </article>
 </section>
+
+<article class="card">
+    <h2>Yealink Uzaktan Rehber</h2>
+    <p class="muted">
+        AX83H ve diğer Yealink modellerde Dizin &gt; Uzak Telefon Defteri
+        (Remote Phone Book URL) alanına aşağıdaki HTTP adresini girin.
+    </p>
+    <div class="grid-2" style="margin-top:14px">
+        <div class="provisioning-url">
+            <span>Genel rehber URL (tüm firmalar)</span>
+            <strong><?= e($phonebookUrl) ?></strong>
+            <div class="toolbar-actions" style="margin-top:8px;gap:8px;display:flex;flex-wrap:wrap">
+                <button class="btn sm" type="button" data-copy="<?= e($phonebookUrl) ?>">Adresi kopyala</button>
+                <a class="btn sm" href="<?= e($phonebookUrl) ?>" target="_blank" rel="noopener">Rehberi aç/test et</a>
+            </div>
+        </div>
+        <?php if ($deptPhonebookUrl !== null): ?>
+        <div class="provisioning-url">
+            <span>Seçili firma rehberi (<?= e(dept_name($activeDeptId)) ?>)</span>
+            <strong><?= e($deptPhonebookUrl) ?></strong>
+            <div class="toolbar-actions" style="margin-top:8px;gap:8px;display:flex;flex-wrap:wrap">
+                <button class="btn sm" type="button" data-copy="<?= e($deptPhonebookUrl) ?>">Adresi kopyala</button>
+                <a class="btn sm" href="<?= e($deptPhonebookUrl) ?>" target="_blank" rel="noopener">Rehberi aç/test et</a>
+            </div>
+        </div>
+        <?php endif; ?>
+    </div>
+</article>
 
 <div class="toolbar provisioning-toolbar">
     <div>

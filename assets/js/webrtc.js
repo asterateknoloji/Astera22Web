@@ -23,6 +23,16 @@ const AsteraRtc = {
     localHistory: [],
     crmPrevious: null,
     crmSeen: {},
+    crmConfig: window.ASTERA?.urlTrigger || null,
+    incomingCallerRaw: '',
+    incomingCallerDisplayName: '',
+    sipCallId: '',
+    privacy: window.ASTERA?.privacy || {
+        mask_incoming_number: false,
+        mask_outgoing_number: false,
+        show_short_numbers: true,
+    },
+    dialRaw: '',
 
     init() {
         const connectBtn = document.getElementById('rtcConnect');
@@ -62,6 +72,10 @@ const AsteraRtc = {
         document.getElementById('sipPad').addEventListener('click', (e) => {
             const b = e.target.closest('[data-digit]');
             if (b) this.press(b.dataset.digit);
+        });
+        document.getElementById('rtcNum').addEventListener('input', () => {
+            const value = document.getElementById('rtcNum').value || '';
+            if (!value.includes('*')) this.dialRaw = '';
         });
         document.getElementById('rtcNum').addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
@@ -159,6 +173,7 @@ const AsteraRtc = {
             }
             const data = await response.json();
             if (!response.ok || !data.ok) return;
+            if (data.privacy) this.privacy = data.privacy;
             const states = data.extensions || {};
             document.querySelectorAll('.sip-contact[data-sip]').forEach((contact) => {
                 const current = states[contact.dataset.sip] || {
@@ -251,46 +266,33 @@ const AsteraRtc = {
         if (empty) empty.hidden = visible !== 0;
     },
 
-    handleUrlTrigger(config, states) {
-        const account = this.selected();
-        if (!config || !account || !states[account.sip]) {
-            this.crmPrevious = null;
-            return;
-        }
-        const current = states[account.sip];
-        const previous = this.crmPrevious;
-        const trigger = config.trigger || 'ring';
-        let event = '';
-        if (
-            current.state === 'ringing'
-            && current.direction === 'incoming'
-            && current.peer
-            && ['ring', 'both'].includes(trigger)
-            && (!previous || previous.state !== 'ringing' || previous.event_id !== current.event_id)
-        ) {
-            event = 'ring';
-        } else if (
-            current.state === 'talking'
-            && current.direction === 'incoming'
-            && current.peer
-            && ['answer', 'both'].includes(trigger)
-            && (
-                previous?.state !== 'talking'
-                || previous?.event_id !== current.event_id
-            )
-        ) {
-            event = 'answer';
-        }
-        this.crmPrevious = { ...current };
-        if (!event) return;
-        const raw = String(current.peer || '');
-        const digits = raw.replace(/\D+/g, '');
-        const minimumDigits = Math.max(1, Number(config.min_digits || 7));
-        if (digits.length < minimumDigits) return;
-        const eventKey = [account.sip, event, current.event_id || current.peer].join('|');
-        if (this.crmSeen[eventKey]) return;
-        this.crmSeen[eventKey] = true;
+    crmTriggerConfig() {
+        return this.crmConfig || window.ASTERA?.urlTrigger || null;
+    },
 
+    crmCallerDigits(callerRaw) {
+        const raw = String(callerRaw || '');
+        if (!raw || raw.includes('*')) return '';
+        const digits = raw.replace(/\D+/g, '');
+        return digits;
+    },
+
+    crmCallerForEvent(current) {
+        const fromSip = String(this.incomingCallerRaw || '');
+        if (this.crmCallerDigits(fromSip)) return fromSip;
+        const fromBlf = String(current?.peer_raw || '');
+        if (this.crmCallerDigits(fromBlf)) return fromBlf;
+        return '';
+    },
+
+    buildCrmUrl(config, account, callerRaw, event, callId = '') {
+        if (!config || !account) return '';
+        const digits = this.crmCallerDigits(callerRaw);
+        if (!digits) return '';
+        const raw = String(callerRaw || '');
+        const minimumDigits = Math.max(1, Number(config.min_digits || 7));
+        if (digits.length < minimumDigits) return '';
+        if (digits.startsWith('90') && digits.length < 12) return '';
         let caller = config.number_format === 'raw' ? raw : digits;
         if (config.number_format === 'e164_tr') {
             caller = digits.startsWith('90')
@@ -302,7 +304,7 @@ const AsteraRtc = {
             '{extension}': encodeURIComponent(account.exten),
             '{department}': encodeURIComponent(config.dept || account.dept || ''),
             '{event}': encodeURIComponent(event),
-            '{callid}': encodeURIComponent(current.event_id || ''),
+            '{callid}': encodeURIComponent(callId || ''),
         };
         let url = String(config.url_template || '');
         Object.entries(replacements).forEach(([key, value]) => {
@@ -311,16 +313,108 @@ const AsteraRtc = {
         if (!String(config.url_template || '').includes('{caller}')) {
             url += encodeURIComponent(caller);
         }
+        return url;
+    },
+
+    openCrmPopup(url) {
+        if (!url) return false;
         const popup = window.open(url, 'astera-crm');
         if (popup) {
             try { popup.focus(); } catch (error) { /* cross-origin olabilir */ }
-        } else {
-            Astera.toast('CRM penceresi engellendi; açılır pencereye izin verin.', true);
+            return true;
         }
+        Astera.toast('CRM penceresi engellendi; açılır pencereye izin verin.', true);
+        return false;
+    },
+
+    isClickToCallIncoming(name = '') {
+        return String(name || '').trim().toLowerCase() === 'aranacak';
+    },
+
+    triggerCrmEvent(event, callerRaw, callId = '', callerName = '') {
+        const config = this.crmTriggerConfig();
+        const account = this.selected();
+        if (!config || !account || !callerRaw) return;
+        if (this.isClickToCallIncoming(callerName)) return;
+        const trigger = config.trigger || 'ring';
+        if (event === 'ring' && !['ring', 'both'].includes(trigger)) return;
+        if (event === 'answer' && !['answer', 'both'].includes(trigger)) return;
+        const id = callId || callerRaw;
+        const eventKey = [account.sip, event, id].join('|');
+        if (this.crmSeen[eventKey]) return;
+        const url = this.buildCrmUrl(config, account, callerRaw, event, callId);
+        if (!url) return;
+        this.crmSeen[eventKey] = true;
+        this.openCrmPopup(url);
+    },
+
+    handleUrlTrigger(config, states) {
+        if (config) this.crmConfig = config;
+        const active = this.crmTriggerConfig();
+        const account = this.selected();
+        if (!active || !account || !states[account.sip]) {
+            this.crmPrevious = null;
+            return;
+        }
+        const current = states[account.sip];
+        const previous = this.crmPrevious;
+        const trigger = active.trigger || 'ring';
+        let event = '';
+        const peer = this.crmCallerForEvent(current);
+        if (this.incoming && this.isClickToCallIncoming(this.incomingCallerDisplayName || '')) {
+            this.crmPrevious = { ...current };
+            return;
+        }
+        if (
+            current.state === 'ringing'
+            && current.direction === 'incoming'
+            && peer
+            && ['ring', 'both'].includes(trigger)
+            && (!previous || previous.state !== 'ringing' || previous.event_id !== current.event_id)
+        ) {
+            event = 'ring';
+        } else if (
+            current.state === 'talking'
+            && current.direction === 'incoming'
+            && peer
+            && ['answer', 'both'].includes(trigger)
+            && (
+                previous?.state !== 'talking'
+                || previous?.event_id !== current.event_id
+            )
+        ) {
+            event = 'answer';
+        }
+        this.crmPrevious = { ...current };
+        if (!event) return;
+        const caller = peer || this.crmCallerForEvent(current);
+        if (!caller) return;
+        const sipDigits = this.crmCallerDigits(this.incomingCallerRaw);
+        if (
+            event === 'ring'
+            && this.incoming
+            && sipDigits
+            && this.crmCallerDigits(caller) === sipDigits
+        ) {
+            return;
+        }
+        this.triggerCrmEvent(event, caller, current.event_id || '');
     },
 
     syncAccount() {
         const row = this.selected();
+        if (row) {
+            this.privacy = {
+                mask_incoming_number: row.maskIncoming,
+                mask_outgoing_number: row.maskOutgoing,
+                show_short_numbers: row.showShort,
+            };
+            if (window.ASTERA.webphoneAdminMode && row.id) {
+                window.ASTERA.webphoneStatusUrl =
+                    String(window.ASTERA.webphoneStatusBase || '')
+                    + encodeURIComponent(row.id);
+            }
+        }
         document.getElementById('sipTitleExt').textContent = row ? row.exten : 'telefon';
         document.getElementById('sipAccount').textContent = row
             ? String(row.sip || row.exten).replace(/_/g, ' ')
@@ -333,6 +427,10 @@ const AsteraRtc = {
             try { this.session.sendDTMF(d); } catch (e) { /* ignore */ }
         }
         const inp = document.getElementById('rtcNum');
+        if (inp.value.includes('*')) {
+            this.dialRaw = '';
+            inp.value = '';
+        }
         inp.value += d;
         inp.focus();
     },
@@ -345,6 +443,7 @@ const AsteraRtc = {
 
     clearNumber() {
         this.playKeyTone('clear');
+        this.dialRaw = '';
         document.getElementById('rtcNum').value = '';
     },
 
@@ -359,6 +458,7 @@ const AsteraRtc = {
             Astera.toast('Önce mevcut çağrıyı bitirin', true);
             return false;
         }
+        this.dialRaw = cleanNumber;
         document.getElementById('rtcNum').value = cleanNumber;
         this.tab('keys');
         this.call();
@@ -412,13 +512,83 @@ const AsteraRtc = {
         const opt = sel?.selectedOptions[0];
         if (!opt || !opt.value) return null;
         return {
+            id: opt.dataset.id || '',
             exten: opt.value,
             sip: opt.dataset.sip,
             auth: opt.dataset.auth,
             pass: opt.dataset.pass,
             name: opt.dataset.name,
             dept: opt.dataset.dept || '',
+            maskIncoming: opt.dataset.maskIncoming === '1',
+            maskOutgoing: opt.dataset.maskOutgoing === '1',
+            showShort: opt.dataset.showShort !== '0',
         };
+    },
+
+    historyDirection(dir) {
+        return String(dir || '') === '↙' ? 'incoming' : 'outgoing';
+    },
+
+    historyNumbers(row) {
+        const direction = this.historyDirection(row.dir);
+        let raw = String(row.dial_num || '').trim();
+        if (raw.includes('*')) {
+            raw = '';
+        }
+        if (!raw) {
+            const fallback = String(row.num || '').trim();
+            raw = fallback.includes('*') ? '' : fallback;
+        }
+        const masked = this.masks(direction);
+        const display = raw
+            ? (masked ? this.maskNumber(raw) : raw)
+            : String(row.num || '').trim();
+        return { raw, display, direction, masked, dialable: raw !== '' };
+    },
+
+    setDialNumber(raw, direction) {
+        const visible = this.masks(direction)
+            ? this.maskNumber(raw)
+            : String(raw || '');
+        this.dialRaw = String(raw || '');
+        const field = document.getElementById('rtcNum');
+        if (field) field.value = visible;
+    },
+
+    dialDestination() {
+        const field = document.getElementById('rtcNum');
+        const visible = String(field?.value || '').trim();
+        if (visible.includes('*') && this.dialRaw) {
+            return this.dialRaw.trim();
+        }
+        return visible;
+    },
+
+    maskNumber(value) {
+        const text = String(value ?? '');
+        if (!/\d/.test(text)) return text;
+        if (/sip:/i.test(text)) {
+            return text.replace(/sip:([^@;>\s]+)/ig, (_, user) => 'sip:' + this.maskNumber(user));
+        }
+        const candidate = text.trim();
+        const phoneLike = /^[+*#().\s-]*\d[0-9+*#().\s-]*$/.test(candidate);
+        if (!phoneLike) return text;
+        const digitCount = (text.match(/\d/g) || []).length;
+        if (digitCount <= 7 && this.privacy?.show_short_numbers !== false) return text;
+        let remaining = digitCount <= 7 ? digitCount : Math.min(4, digitCount);
+        return [...text].reverse().map((char) => {
+            if (remaining > 0 && /\d/.test(char)) {
+                remaining--;
+                return '*';
+            }
+            return char;
+        }).reverse().join('');
+    },
+
+    masks(direction) {
+        return direction === 'incoming'
+            ? this.privacy?.mask_incoming_number === true
+            : this.privacy?.mask_outgoing_number === true;
     },
 
     findExt(num) {
@@ -539,9 +709,19 @@ const AsteraRtc = {
     },
 
     logHist(dir, num, ok) {
+        const direction = this.historyDirection(dir);
+        let raw = String(num || '').trim();
+        if (raw.includes('*')) {
+            raw = String(this.dialRaw || '').trim();
+        }
+        if (!raw) {
+            return;
+        }
+        const visible = this.masks(direction) ? this.maskNumber(raw) : raw;
         this.localHistory.unshift({
             dir,
-            num,
+            num: visible,
+            dial_num: raw,
             ok,
             at: new Date().toLocaleTimeString('tr-TR'),
             createdAt: Date.now(),
@@ -552,9 +732,13 @@ const AsteraRtc = {
 
     reconcileLocalHistory() {
         this.localHistory = this.localHistory.filter((local) => {
+            const localDial = String(local.dial_num || '').trim();
+            if (!localDial) {
+                return true;
+            }
             return !this.history.some((remote) => (
                 String(remote.dir || '') === String(local.dir || '')
-                && String(remote.num || '') === String(local.num || '')
+                && String(remote.dial_num || '').trim() === localDial
                 && this.historyTimeDifference(remote.at, local.createdAt) <= 120
             ));
         });
@@ -576,14 +760,29 @@ const AsteraRtc = {
         const box = document.getElementById('sipHistory');
         if (!box) return;
         const rows = [...this.localHistory, ...this.history].slice(0, 10);
-        box.innerHTML = rows.map((h) =>
-            `<button type="button" class="sip-person" data-num="${h.num}"><strong>${h.dir} ${h.num}</strong><span>${h.at}${h.ok ? '' : ' · başarısız'}</span></button>`
-        ).join('') || '<p class="muted">Henüz arama yok.</p>';
-        box.querySelectorAll('[data-num]').forEach((b) => {
+        const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+        })[char]);
+        box.innerHTML = rows.map((h) => {
+            const entry = this.historyNumbers(h);
+            const dialAttr = entry.dialable
+                ? ` data-dial="${escape(entry.raw)}" data-direction="${escape(entry.direction)}"`
+                : ' data-dial-locked="1"';
+            return `<button type="button" class="sip-person"${dialAttr}><strong>${escape(h.dir)} ${escape(entry.display)}</strong><span>${escape(h.at)}${h.ok === false ? ' · başarısız' : ''}</span></button>`;
+        }).join('') || '<p class="muted">Henüz arama yok.</p>';
+        box.querySelectorAll('[data-dial]').forEach((b) => {
             b.onclick = () => {
-                document.getElementById('rtcNum').value = b.dataset.num;
+                const raw = String(b.dataset.dial || '').trim();
+                if (!raw || raw.includes('*')) {
+                    Astera.toast('Numara gizli; kayıttan tekrar aranamaz.', true);
+                    return;
+                }
+                this.setDialNumber(raw, b.dataset.direction || 'outgoing');
                 this.tab('keys');
             };
+        });
+        box.querySelectorAll('[data-dial-locked]').forEach((b) => {
+            b.onclick = () => Astera.toast('Numara gizli; kayıttan tekrar aranamaz.', true);
         });
     },
 
@@ -596,6 +795,7 @@ const AsteraRtc = {
     },
 
     async resolveIncomingCustomer(number, fallbackName = '') {
+        if (this.masks('incoming')) return;
         const endpoint = window.ASTERA.webphoneCustomerUrl;
         if (!endpoint) return;
         try {
@@ -620,11 +820,15 @@ const AsteraRtc = {
     },
 
     showIncoming(from, name = '') {
+        const masked = this.masks('incoming');
+        const visibleNumber = masked ? this.maskNumber(from) : from;
         this.incoming = true;
-        this.incomingNumber = from;
-        document.getElementById('rtcNum').value = from;
+        this.incomingCallerRaw = String(from || '');
+        this.incomingCallerDisplayName = String(name || '');
+        this.incomingNumber = masked ? '' : from;
+        document.getElementById('rtcNum').value = visibleNumber;
         const fromEl = document.getElementById('sipFrom');
-        const label = this.incomingLabel(from, name);
+        const label = this.incomingLabel(visibleNumber, masked ? this.maskNumber(name) : name);
         if (fromEl) fromEl.textContent = label;
         this.setMode('in');
         this.startRing();
@@ -633,7 +837,8 @@ const AsteraRtc = {
         if (window.Notification && Notification.permission === 'granted') {
             try { new Notification('ASTERA', { body: 'Gelen çağrı ' + label, silent: true }); } catch (e) { /* ignore */ }
         }
-        this.resolveIncomingCustomer(from, name);
+        if (!masked) this.resolveIncomingCustomer(from, name);
+        this.triggerCrmEvent('ring', this.incomingCallerRaw, this.sipCallId, name);
         if (document.getElementById('rtcAuto')?.checked) {
             clearTimeout(this.autoAnswerTimer);
             this.setState('Otomatik cevap hazırlanıyor…', true);
@@ -651,13 +856,16 @@ const AsteraRtc = {
         }
     },
 
-    hideIncoming() {
+    clearIncomingState() {
         if (this.autoAnswerTimer) {
             clearTimeout(this.autoAnswerTimer);
             this.autoAnswerTimer = null;
         }
         this.incoming = false;
         this.incomingNumber = '';
+        this.incomingCallerRaw = '';
+        this.incomingCallerDisplayName = '';
+        this.sipCallId = '';
         const banner = document.getElementById('sipIncoming');
         if (banner) banner.hidden = true;
         this.stopRing();
@@ -697,7 +905,7 @@ const AsteraRtc = {
             if (this.pendingCall) {
                 const n = this.pendingCall;
                 this.pendingCall = null;
-                document.getElementById('rtcNum').value = n;
+                this.setDialNumber(n, 'outgoing');
                 this.call();
             }
         });
@@ -718,7 +926,7 @@ const AsteraRtc = {
     },
 
     disconnect() {
-        this.hideIncoming();
+        this.clearIncomingState();
         this.stopCallClock();
         if (this.session) {
             try { this.session.terminate(); } catch (e) { /* ignore */ }
@@ -811,7 +1019,7 @@ const AsteraRtc = {
                     const why = (e && e.cause) || 'arama başarısız';
                     this.setState(String(why));
                     Astera.toast(this.failText(why), true);
-                    this.logHist('↗', document.getElementById('rtcNum').value, false);
+                    this.logHist('↗', this.dialDestination(), false);
                     this.clearCall();
                 },
                 ended: () => this.clearCall(),
@@ -820,7 +1028,12 @@ const AsteraRtc = {
     },
 
     onTalk() {
-        this.hideIncoming();
+        const incomingCaller = this.incomingCallerRaw;
+        const callId = this.sipCallId;
+        this.clearIncomingState();
+        if (incomingCaller) {
+            this.triggerCrmEvent('answer', incomingCaller, callId, this.incomingCallerDisplayName || '');
+        }
         this.setState('Bağlandı', true);
         this.setMode('talk');
         this.startCallClock();
@@ -878,6 +1091,11 @@ const AsteraRtc = {
                     || session.remote_identity?.display_name
                     || '?';
                 const fromName = session.remote_identity?.display_name || '';
+                this.sipCallId = String(
+                    session.call_id
+                    || session.id
+                    || ''
+                );
                 this.logHist('↙', from, true);
                 this.showIncoming(from, fromName);
             } else {
@@ -911,7 +1129,7 @@ const AsteraRtc = {
     },
 
     call() {
-        const num = (document.getElementById('rtcNum').value || '').trim();
+        const num = this.dialDestination();
         if (!num) return Astera.toast('Numara yazın', true);
         if (!this.ua || !this.ua.isRegistered()) {
             this.pendingCall = num;
@@ -930,6 +1148,9 @@ const AsteraRtc = {
         this.logHist('↗', num, true);
         try {
             this.ua.call('sip:' + num + '@' + window.ASTERA.pbxHost, this.rtcOpts());
+            if (this.masks('outgoing')) {
+                this.setDialNumber(num, 'outgoing');
+            }
             this.setMode('out');
         } catch (err) {
             Astera.toast(err.message || 'Arama başlatılamadı', true);
@@ -964,7 +1185,7 @@ const AsteraRtc = {
     },
 
     hangup() {
-        this.hideIncoming();
+        this.clearIncomingState();
         if (this.session) {
             try { this.session.terminate(); } catch (e) { /* ignore */ }
         }
@@ -1041,7 +1262,7 @@ const AsteraRtc = {
     },
 
     clearCall() {
-        this.hideIncoming();
+        this.clearIncomingState();
         this.stopCallClock();
         this.releasePreparedMicrophone();
         this.session = null;

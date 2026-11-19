@@ -20,6 +20,7 @@ $navItems[] = ['group' => 'Uygulamalar', 'icon' => 'layout-grid', 'sections' => 
     'queues' => 'Kuyruklar',
     'ringgroups' => 'Ring grup',
     'ivr' => 'IVR',
+    'visual_ivr' => 'Visual IVR Tasarımcısı',
     'time' => 'Zaman koşulu',
     'announcements' => 'Duyurular',
     'conferences' => 'Konferans',
@@ -39,10 +40,11 @@ $navItems[] = ['group' => 'Hatlar', 'icon' => 'route', 'sections' => [[null, [
     'blacklist' => 'Kara liste',
 ]]]];
 $navItems[] = ['group' => 'Raporlar', 'icon' => 'chart-column', 'sections' => [[null, [
-    'cdr' => 'Çağrı listesi',
-    'reports' => 'Trunk raporu',
-    'queue_missed_calls' => 'Kuyruk kaçan çağrılar',
-    'queue_log' => 'Kuyruk olayları',
+    'cdr' => 'Çağrı Listesi',
+    'reports' => 'Trunk Raporu',
+    'queue_missed_calls' => 'Kuyruk Kaçan Çağrılar',
+    'queue_log' => 'Kuyruk Olayları',
+    'report_schedules' => 'Rapor E-posta Görevleri',
 ]]], 'hidden' => ['recordings' => 'Ses kayıtları']];
 $navItems[] = ['group' => 'Medya', 'icon' => 'audio-lines', 'sections' => [[null, [
     'sounds' => 'Sistem sesleri',
@@ -66,9 +68,36 @@ if (is_super()) {
     ]];
 }
 
+$visibleNavItems = [];
+foreach ($navItems as $item) {
+    if (!isset($item['group'])) {
+        if (can_page((string) $item['page'])) {
+            $visibleNavItems[] = $item;
+        }
+        continue;
+    }
+    $visibleSections = [];
+    foreach ($item['sections'] as [$sectionLabel, $links]) {
+        $links = array_filter(
+            $links,
+            static fn(string $label, string $page): bool => can_page($page),
+            ARRAY_FILTER_USE_BOTH
+        );
+        if ($links) {
+            $visibleSections[] = [$sectionLabel, $links];
+        }
+    }
+    if ($visibleSections) {
+        $item['sections'] = $visibleSections;
+        $visibleNavItems[] = $item;
+    }
+}
+$navItems = $visibleNavItems;
+
 $pageMeta = [
     'dashboard' => ['Santral özeti', 'Bugünkü çağrılar, kayıtlı aboneler ve sunucu durumu.'],
     'departments' => ['Firmalar / departmanlar', 'Firmaları, panel kullanıcılarını ve abone aralıklarını yönetin.'],
+    'users' => ['Panel kullanıcıları', 'Kullanıcıların görebileceği menüleri ve ses kaydı erişimini yönetin.'],
     'crm' => ['Fihrist Kayıtları', 'Müşteri ve kişi kayıtlarını arayın, düzenleyin.'],
     'extensions' => ['Dahili aboneler', 'SIP, DAHDI ve özel kanal abonelerini yönetin.'],
     'webrtc' => ['WebPhone', 'Tarayıcı tabanlı telefon ve BLF paneli.'],
@@ -82,6 +111,7 @@ $pageMeta = [
     'queues' => ['Çağrı kuyrukları', 'Kuyruk stratejileri, üyeler ve bekleme ayarları.'],
     'ringgroups' => ['Ring grupları', 'Aynı anda ya da sırayla çalan dahili grupları.'],
     'ivr' => ['IVR / sesli menü', 'Tuşlamalı karşılama menüleri ve hedefleri.'],
+    'visual_ivr' => ['Visual IVR Tasarımcısı', 'Çağrı akışlarını görsel olarak tasarlayın ve doğrulayın.'],
     'time' => ['Zaman koşulları', 'Mesai saatlerine göre çağrı yönlendirme.'],
     'announcements' => ['Duyurular', 'Ses dosyası çalıp hedefe yönlendiren duyurular.'],
     'conferences' => ['Konferans odaları', 'Çok katılımcılı görüşme odaları ve PIN ayarları.'],
@@ -95,10 +125,11 @@ $pageMeta = [
     'sounds' => ['Sistem sesleri ve MOH', 'Sistem sesleri, yüklenen kayıtlar ve bekleme müziği.'],
     'blacklist' => ['Kara liste', 'Engellenen arayan numaraları.'],
     'recordings' => ['Ses kayıtları', 'Görüşme kayıtlarını dinleyin ve indirin.'],
-    'reports' => ['Trunk raporu', 'Dış hat bazında çağrı ve süre raporları.'],
-    'cdr' => ['Çağrı listesi', 'Çağrı detay kayıtlarını filtreleyin ve dışa aktarın.'],
-    'queue_log' => ['Kuyruk olayları', 'Kuyruk giriş, cevap ve terk olayları.'],
-    'queue_missed_calls' => ['Kuyruk kaçan çağrılar', 'Kuyrukta cevapsız kalan ve geri aranacak çağrılar.'],
+    'cdr' => ['Çağrı Listesi', 'Çağrı detay kayıtlarını filtreleyin ve dışa aktarın.'],
+    'reports' => ['Trunk Raporu', 'Dış hat bazında çağrı ve süre raporları.'],
+    'queue_missed_calls' => ['Kuyruk Kaçan Çağrılar', 'Kuyrukta cevapsız kalan ve geri aranacak çağrılar.'],
+    'queue_log' => ['Kuyruk Olayları', 'Kuyruk giriş, cevap ve terk olayları.'],
+    'report_schedules' => ['Rapor E-posta Görevleri', 'Raporları zamanlayın ve gönderim durumunu izleyin.'],
     'contexts' => ['Dialplan context’leri', 'Firma bazlı dialplan context tanımları.'],
     'logs' => ['Asterisk log', 'Santral günlüklerini filtreleyip inceleyin.'],
     'security' => ['Güvenlik / IP izinleri', 'Güvenlik duvarı, izinli ağlar ve ülke filtresi.'],

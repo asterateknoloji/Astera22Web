@@ -2,7 +2,9 @@
 require_once dirname(__DIR__) . '/includes/callcenter.php';
 
 $rows = departments();
+$nextDepartmentCode = department_next_code($rows);
 $extensions = store_read('extensions');
+$subscriberLicenseLimit = license_limit('subscribers.extensions', null);
 $supervisorsByDepartment = [];
 foreach (callcenter_rows(
     "SELECT dept_id, username, password_hash FROM callcenter_supervisor_users "
@@ -17,7 +19,9 @@ foreach (callcenter_rows(
 ?>
 <div class="toolbar">
     <p class="muted">Her kayıt ayrı bir santral gibidir: kendi aboneleri, dış hattı, kuyruğu ve kayıtları. Birbirlerini arayamazlar.</p>
-    <button class="btn primary" type="button" id="addDept">Firma ekle</button>
+    <button class="btn primary" type="button" id="addDept"
+        data-next-code="<?= e($nextDepartmentCode) ?>"
+        data-extension-license-limit="<?= $subscriberLicenseLimit ?? 0 ?>">Firma ekle</button>
 </div>
 <article class="card flush">
     <table>
@@ -36,9 +40,15 @@ foreach (callcenter_rows(
         <tbody>
         <?php foreach ($rows as $row):
             $count = count(array_filter($extensions, static fn($e) => ($e['dept'] ?? '') === $row['id']));
-            $limit = max(0, (int) ($row['extension_limit'] ?? 0));
+            $configuredLimit = max(0, (int) ($row['extension_limit'] ?? 0));
+            $limit = $subscriberLicenseLimit === null
+                ? $configuredLimit
+                : ($configuredLimit > 0
+                    ? min($configuredLimit, $subscriberLicenseLimit)
+                    : $subscriberLicenseLimit);
             $supervisorAccount = $supervisorsByDepartment[(string) $row['id']] ?? null;
             $editRow = $row;
+            $editRow['extension_limit'] = $limit;
             unset($editRow['panel_pass']);
             $editRow['panel_pass_set'] = !empty($row['panel_pass']);
             $editRow['supervisor_username'] = (string) ($supervisorAccount['username'] ?? 'admin');
@@ -68,6 +78,7 @@ foreach (callcenter_rows(
                     <?php endif; ?>
                 </td>
                 <td class="right">
+                    <a class="btn sm" href="index.php?p=users&amp;dept=<?= e($row['id']) ?>">Kullanıcılar</a>
                     <button class="btn sm" type="button" data-edit-dept='<?= e(json_encode($editRow, JSON_UNESCAPED_UNICODE)) ?>'>Düzenle</button>
                     <?php if (($row['id'] ?? '') !== 'genel'): ?>
                         <button class="btn sm danger" type="button" data-del-dept="<?= e($row['id']) ?>">Sil</button>

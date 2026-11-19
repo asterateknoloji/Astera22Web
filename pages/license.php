@@ -17,6 +17,7 @@ try {
 $licenseFeatures = [
     'subscribers.extensions' => ['Abone', 'Dahili numara', true],
     'concurrent.external_calls' => ['Eşzamanlı çağrı', 'Harici trunk görüşmesi', true],
+    'panel.users' => ['Panel', 'Panel kullanıcısı', true],
     'callcenter.queues' => ['Çağrı merkezi', 'Kuyruk', true],
     'callcenter.ringgroups' => ['Çağrı merkezi', 'Ring grup', true],
     'callcenter.agents' => ['Çağrı merkezi', 'Agent', true],
@@ -38,7 +39,9 @@ $licenseFeatures = [
     <div class="license-state is-<?= e((string) ($licenseStatus['status'] ?? 'unknown')) ?>">
         <small>Durum</small>
         <strong>
-            <?php if (($licenseStatus['mode'] ?? '') === 'legacy'): ?>
+            <?php if (($licenseStatus['mode'] ?? '') === 'default'): ?>
+                Kurulum lisansı · limit <?= (int) ($licenseStatus['default_limit'] ?? 0) ?>
+            <?php elseif (($licenseStatus['mode'] ?? '') === 'legacy'): ?>
                 Legacy · sınırsız
             <?php elseif (($licenseStatus['status'] ?? '') === 'valid'): ?>
                 Lisans geçerli

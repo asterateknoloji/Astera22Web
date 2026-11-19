@@ -353,6 +353,91 @@ const Astera = {
         ).join('');
     },
 
+    recordingPolicyRow(field, value, label, help = '') {
+        const policies = {
+            always: 'Her zaman',
+            dontcare: 'Farketmez',
+            never: 'Asla',
+        };
+        const current = ['always', 'dontcare', 'never'].includes(String(value)) ? String(value) : 'dontcare';
+        return `
+            <div class="recording-policy-row">
+                <div class="recording-policy-label">
+                    <span>${label}</span>
+                    ${help ? `<span class="field-help" title="${this.escapeHtml(help)}">?</span>` : ''}
+                </div>
+                <div class="segmented-control" role="radiogroup" aria-label="${this.escapeHtml(label)}">
+                    ${Object.entries(policies).map(([key, text]) => `
+                        <label class="segmented-option">
+                            <input type="radio" name="${field}" value="${key}" ${current === key ? 'checked' : ''}>
+                            <span>${text}</span>
+                        </label>`).join('')}
+                </div>
+            </div>`;
+    },
+
+    escapeHtml(value) {
+        return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;'
+        })[char]);
+    },
+
+    extensionRecordingPolicy(field, row = {}) {
+        const value = row[field];
+        if (['always', 'dontcare', 'never'].includes(String(value))) {
+            return String(value);
+        }
+        return row.exten ? 'dontcare' : 'always';
+    },
+
+    recordingOptionsFieldset(row = {}) {
+        const policy = (field) => this.extensionRecordingPolicy(field, row);
+        const onDemand = !!row.record_on_demand;
+        const priority = Number.isFinite(Number(row.record_priority))
+            ? Math.max(0, Math.min(20, Number(row.record_priority)))
+            : 10;
+        const priorities = Array.from({ length: 21 }, (_, index) => index);
+        return `
+            <fieldset class="fieldset extension-wide recording-options">
+                <legend>Kayıt seçenekleri</legend>
+                ${this.recordingPolicyRow('record_inbound_external', policy('record_inbound_external'), 'Gelen dış çağrılar', 'PSTN veya dış hatlardan gelen çağrılar için kayıt tercihi.')}
+                ${this.recordingPolicyRow('record_outbound_external', policy('record_outbound_external'), 'Giden dış çağrılar', 'Firma dışına yapılan çağrılar için kayıt tercihi.')}
+                ${this.recordingPolicyRow('record_inbound_internal', policy('record_inbound_internal'), 'Gelen dahili çağrılar', 'Firma içinden bu aboneye gelen çağrılar için kayıt tercihi.')}
+                ${this.recordingPolicyRow('record_outbound_internal', policy('record_outbound_internal'), 'Giden dahili çağrılar', 'Bu aboneden başka dahiliye yapılan çağrılar için kayıt tercihi.')}
+                <div class="recording-policy-row">
+                    <div class="recording-policy-label">
+                        <span>İsteğe bağlı kayıt</span>
+                        <span class="field-help" title="Açıkken isteğe bağlı DTMF ile kayıt başlatılabilir; otomatik kayıt politikalarını tek başına kapatmaz.">?</span>
+                    </div>
+                    <div class="segmented-control" role="radiogroup" aria-label="İsteğe bağlı kayıt">
+                        <label class="segmented-option">
+                            <input type="radio" name="record_on_demand" value="" ${!onDemand ? 'checked' : ''}>
+                            <span>Kapalı</span>
+                        </label>
+                        <label class="segmented-option">
+                            <input type="radio" name="record_on_demand" value="1" ${onDemand ? 'checked' : ''}>
+                            <span>Açık</span>
+                        </label>
+                    </div>
+                </div>
+                <label class="recording-policy-row recording-priority">
+                    <span class="recording-policy-label">Kayıt öncelik politikası
+                        <span class="field-help" title="Çakışan kayıt kurallarında kullanılacak öncelik (0-20). Şu an yalnızca saklanır.">?</span>
+                    </span>
+                    <select name="record_priority">
+                        ${priorities.map((item) => `<option value="${item}" ${item === priority ? 'selected' : ''}>${item}</option>`).join('')}
+                    </select>
+                </label>
+                <label class="recording-format-row">Kayıt formatı
+                    <select name="record_format">
+                        <option value="wav" ${(row.record_format || 'wav') === 'wav' ? 'selected' : ''}>WAV</option>
+                        <option value="gsm" ${row.record_format === 'gsm' ? 'selected' : ''}>GSM</option>
+                        <option value="ulaw" ${row.record_format === 'ulaw' ? 'selected' : ''}>ULAW</option>
+                    </select>
+                </label>
+            </fieldset>`;
+    },
+
     formSubmit(form, action, extra = {}, { skipUnchanged = true } = {}) {
         const snapshot = () => JSON.stringify(
             [...new FormData(form).entries()]
@@ -511,16 +596,27 @@ const Astera = {
     },
 
     pageDepartments() {
+        const addButton = document.getElementById('addDept');
+        const nextCode = addButton?.dataset.nextCode || '110';
+        const extensionLicenseLimit = Number(addButton?.dataset.extensionLicenseLimit || 0);
         const open = (row = {}) => {
+            const codeField = row.id
+                ? `<input name="id" readonly value="${row.id}">`
+                : `<input readonly value="${nextCode}" aria-describedby="automaticDepartmentCode">
+                   <small class="muted" id="automaticDepartmentCode">Kaydederken otomatik ve kalıcı olarak atanır.</small>`;
             this.modal(`
                 <h3>${row.id ? 'Firma düzenle' : 'Firma ekle'}</h3>
                 <form id="f">
-                    <label>Kod (kalıcı)<input name="id" required value="${row.id || ''}" ${row.id ? 'readonly' : ''} placeholder="acme"></label>
+                    <label>Kod (kalıcı)${codeField}</label>
                     <label>Ad<input name="name" required value="${row.name || ''}" placeholder="Acme Ltd"></label>
                     <label>Giden arayan no (CID)<input name="cid" value="${row.cid || ''}"></label>
                     <label>Abone limiti
-                        <input name="extension_limit" type="number" min="0" max="100000" value="${row.extension_limit ?? 0}">
-                        <small class="muted">0 = sınırsız</small>
+                        <input name="extension_limit" type="number" min="0"
+                            max="${extensionLicenseLimit > 0 ? extensionLicenseLimit : 100000}"
+                            value="${row.extension_limit ?? (extensionLicenseLimit || 0)}">
+                        <small class="muted">${extensionLicenseLimit > 0
+                            ? `Lisans tavanı: ${extensionLicenseLimit}`
+                            : '0 = sınırsız'}</small>
                     </label>
                     <label><input type="checkbox" name="record" ${row.record !== false ? 'checked' : ''}> Ses kaydı</label>
                     <label>Firma paneli kullanıcısı<input name="panel_user" value="${row.panel_user || ''}" placeholder="sadece bu firmayı görür"></label>
@@ -544,7 +640,7 @@ const Astera = {
             document.getElementById('c').onclick = () => this.closeModal();
             this.formSubmit(document.getElementById('f'), 'department_save');
         };
-        document.getElementById('addDept').onclick = () => open();
+        addButton.onclick = () => open();
         document.querySelectorAll('[data-edit-dept]').forEach((b) => b.onclick = () => open(JSON.parse(b.dataset.editDept)));
         document.querySelectorAll('[data-del-dept]').forEach((b) => b.onclick = async () => {
             if (!confirm('Firma silinsin mi?')) return;
@@ -577,7 +673,6 @@ const Astera = {
         const open = (row = {}) => {
             const deptId = row.dept || window.ASTERA.dept || '';
             const dept = (window.ASTERA.depts || []).find((item) => item.id === deptId) || {};
-            const recordEnabled = row.record ?? dept.record ?? true;
             const configuredPhoneModes = Array.isArray(row.phone_modes) && row.phone_modes.length
                 ? row.phone_modes
                 : (row.webrtc ? ['webrtc'] : ['softphone']);
@@ -598,8 +693,17 @@ const Astera = {
                         <p>${row.exten ? `${row.exten} numaralı abonenin kimlik, çağrı ve bağlantı ayarları` : 'Yeni abonenin kimlik, çağrı ve bağlantı ayarları'}</p>
                     </div>
                 </div>
-                <form id="f" class="extension-form">
-                    <div class="extension-section-title">Kimlik ve erişim</div>
+                <form id="f" class="extension-form extension-form-tabs">
+                    <div class="extension-tabs" role="tablist" aria-label="Abone ayarları">
+                        <button type="button" id="extensionTab-general" class="extension-tab active" role="tab" data-extension-tab="general" aria-selected="true" aria-controls="extensionPanel-general">Genel</button>
+                        <button type="button" id="extensionTab-sip" class="extension-tab" role="tab" data-extension-tab="sip" aria-selected="false" aria-controls="extensionPanel-sip">SIP ve cihaz</button>
+                        <button type="button" id="extensionTab-calls" class="extension-tab" role="tab" data-extension-tab="calls" aria-selected="false" aria-controls="extensionPanel-calls">Çağrı özellikleri</button>
+                        <button type="button" id="extensionTab-recording" class="extension-tab" role="tab" data-extension-tab="recording" aria-selected="false" aria-controls="extensionPanel-recording">Kayıt seçenekleri</button>
+                        <button type="button" id="extensionTab-privacy" class="extension-tab" role="tab" data-extension-tab="privacy" aria-selected="false" aria-controls="extensionPanel-privacy">Gizlilik ve güvenlik</button>
+                        <button type="button" id="extensionTab-advanced" class="extension-tab" role="tab" data-extension-tab="advanced" aria-selected="false" aria-controls="extensionPanel-advanced">Gelişmiş</button>
+                    </div>
+                    <div class="extension-tab-panels">
+                    <section class="extension-tab-panel" id="extensionPanel-general" data-extension-panel="general" role="tabpanel" aria-labelledby="extensionTab-general">
                     ${this.deptField(row.dept)}
                     <label>Abone türü
                         <select name="technology" id="extensionTechnology">
@@ -610,6 +714,17 @@ const Astera = {
                     </label>
                     <label>Dahili<input name="exten" required value="${row.exten || ''}" ${row.exten ? 'readonly' : ''}></label>
                     <label>Ad<input name="name" value="${row.name || ''}"></label>
+                    <label>Çalma süresi (sn)<input name="ringtime" type="number" min="8" value="${row.ringtime || 30}"></label>
+                    <label>Gelen DID<input name="did" value="${escape(row.did || '')}" placeholder="Örn. 908503338006 veya +120">
+                        <small class="muted">Doluysa Gelen Çağrılar ekranında bu aboneye bağlı kural otomatik oluşturulur.</small>
+                    </label>
+                    <label>Giden CID<input name="cid_num" value="${row.cid_num || ''}" placeholder="firma CID yoksa"></label>
+                    <label class="extension-wide">Çağrı toplama grupları
+                        <input name="pickup_groups" required value="${escape((Array.isArray(row.pickup_groups) && row.pickup_groups.length ? row.pickup_groups : [1]).join(','))}" placeholder="Örn. 3,4,5">
+                        <small class="muted">Abone birden fazla gruba üye olabilir. 1-63 arasındaki grup numaralarını virgülle ayırın.</small>
+                    </label>
+                    </section>
+                    <section class="extension-tab-panel" id="extensionPanel-sip" data-extension-panel="sip" role="tabpanel" aria-labelledby="extensionTab-sip" hidden>
                     <label data-extension-tech="pjsip">SIP kullanıcı<input name="sipuser" value="${row.sipuser || ''}" placeholder="boş = dahili no"></label>
                     <label data-extension-tech="pjsip">Auth kullanıcı<input name="authuser" value="${row.authuser || row.sipuser || ''}" placeholder="softphone Authentication ID"></label>
                     <label data-extension-tech="pjsip">Parola
@@ -629,60 +744,11 @@ const Astera = {
                     <label data-extension-tech="custom">Özel kanal hedefi
                         <input name="custom_dial" maxlength="160" value="${row.custom_dial || ''}" placeholder="Örn. local/110@from-alcatel">
                     </label>
-                    <label>Çalma süresi (sn)<input name="ringtime" type="number" min="8" value="${row.ringtime || 30}"></label>
-                    <label>Giden CID<input name="cid_num" value="${row.cid_num || ''}" placeholder="firma CID yoksa"></label>
-                    <label class="extension-wide">Çağrı toplama grupları
-                        <input name="pickup_groups" required value="${escape((Array.isArray(row.pickup_groups) && row.pickup_groups.length ? row.pickup_groups : [1]).join(','))}" placeholder="Örn. 3,4,5">
-                        <small class="muted">Abone birden fazla gruba üye olabilir. 1-63 arasındaki grup numaralarını virgülle ayırın.</small>
-                    </label>
-                    <div class="extension-section-title">Çağrı özellikleri</div>
-                    <fieldset class="fieldset extension-wide extension-outbound-permissions">
-                        <legend>Giden Aramalar</legend>
-                        <input type="hidden" name="outbound_routes_present" value="1">
-                        <p class="muted">Bu abonenin kullanabileceği firma çıkışlarını seçin.</p>
-                        <div class="checks extension-outbound-options" id="extensionOutboundRoutes"></div>
-                    </fieldset>
-                    <fieldset class="fieldset"><legend>Ses kaydı</legend>
-                        <label>Çağrı kaydı
-                            <select name="record">
-                                <option value="1" ${recordEnabled ? 'selected' : ''}>Açık</option>
-                                <option value="" ${!recordEnabled ? 'selected' : ''}>Kapalı</option>
-                            </select>
-                        </label>
-                        <label>Kayıt formatı
-                            <select name="record_format">
-                                <option value="wav" ${(row.record_format || 'wav') === 'wav' ? 'selected' : ''}>WAV</option>
-                                <option value="gsm" ${row.record_format === 'gsm' ? 'selected' : ''}>GSM</option>
-                                <option value="ulaw" ${row.record_format === 'ulaw' ? 'selected' : ''}>ULAW</option>
-                            </select>
-                        </label>
-                    </fieldset>
-                    <fieldset class="fieldset"><legend>Mesaj Kutusu</legend>
-                        <label><input type="checkbox" name="vm_enabled" ${row.vm_enabled ? 'checked' : ''}> Mesaj Kutusu - Açık</label>
-                        <label>PIN / WebPhone şifre<input name="vm_pin" inputmode="numeric" pattern="[0-9]{4,10}" value="${row.vm_pin || newNumericPin()}"></label>
-                        <label>E-posta<input name="vm_email" value="${row.vm_email || ''}"></label>
-                    </fieldset>
-                    <label class="extension-wide">Follow me (dahililer, virgül)<input name="followme" value="${row.followme || ''}" placeholder="121,122"></label>
-                    <fieldset class="fieldset extension-wide">
-                        <legend>Cevaplanmazsa / meşgulse</legend>
-                        <p class="muted">Çalma süresi dolduğunda veya abone meşgul/ulaşılamaz olduğunda seçilen hedefe aktarılır.</p>
-                        ${this.destPair('fallback_type', 'fallback_dest', fallbackType, fallbackDest)}
-                    </fieldset>
-                    <div class="extension-section-title">Bağlantı ve cihaz</div>
                     <fieldset class="fieldset" data-extension-tech="pjsip"><legend>Telefon türü</legend>
                         <label><input type="radio" name="phone_modes" value="webrtc" ${phoneMode === 'webrtc' ? 'checked' : ''}> WebRTC · Tarayıcı WebPhone</label>
                         <label><input type="radio" name="phone_modes" value="softphone" ${phoneMode === 'softphone' ? 'checked' : ''}> Softphone · Bilgisayar SIP uygulaması</label>
                         <label><input type="radio" name="phone_modes" value="desk_phone" ${phoneMode === 'desk_phone' ? 'checked' : ''}> Masaüstü Telefon · Fiziksel IP telefon</label>
                         <p class="muted">WebRTC seçildiğinde WSS/WS ve Opus ayarları; diğer seçeneklerde klasik PJSIP transport ayarları uygulanır.</p>
-                    </fieldset>
-                    <fieldset class="fieldset" data-extension-tech="pjsip"><legend>CRM</legend>
-                        <label>CRM otomatik açma
-                            <select name="crm_trigger">
-                                <option value="inherit" ${row.crm_trigger === 'inherit' ? 'selected' : ''}>Firma ayarını kullan</option>
-                                <option value="enabled" ${row.crm_trigger === 'enabled' ? 'selected' : ''}>Açık</option>
-                                <option value="disabled" ${(row.crm_trigger || 'disabled') === 'disabled' ? 'selected' : ''}>Kapalı</option>
-                            </select>
-                        </label>
                     </fieldset>
                     <fieldset class="fieldset" data-extension-tech="pjsip"><legend>SIP</legend>
                         <label>DTMF
@@ -698,13 +764,56 @@ const Astera = {
                                 <option value="tcp" ${row.transport === 'tcp' ? 'selected' : ''}>TCP</option>
                             </select>
                         </label>
-                        ${this.languageField(row.language || 'tr', 'Abone dili')}
-                        <label>Qualify (sn, 0=kapalı)<input name="qualify" type="number" min="0" value="${row.qualify ?? 60}"></label>
                     </fieldset>
                     <fieldset class="fieldset extension-wide" data-extension-tech="pjsip"><legend>Ses kodekleri</legend>
-                        <div class="checks">${this.codecChecks(row.codecs || ['alaw','ulaw'])}</div>
+                        <div class="checks extension-codecs">${this.codecChecks(row.codecs || ['alaw','ulaw'])}</div>
                     </fieldset>
-                    <div class="modal-actions extension-wide">
+                    </section>
+                    <section class="extension-tab-panel" id="extensionPanel-calls" data-extension-panel="calls" role="tabpanel" aria-labelledby="extensionTab-calls" hidden>
+                    <fieldset class="fieldset extension-wide extension-outbound-permissions">
+                        <legend>Giden Aramalar</legend>
+                        <input type="hidden" name="outbound_routes_present" value="1">
+                        <p class="muted">Bu abonenin kullanabileceği firma çıkışlarını seçin.</p>
+                        <div class="checks extension-outbound-options" id="extensionOutboundRoutes"></div>
+                    </fieldset>
+                    <fieldset class="fieldset"><legend>Mesaj Kutusu</legend>
+                        <label><input type="checkbox" name="vm_enabled" ${row.vm_enabled ? 'checked' : ''}> Mesaj Kutusu - Açık</label>
+                        <label>PIN / WebPhone şifre<input name="vm_pin" inputmode="numeric" pattern="[0-9]{4,10}" value="${row.vm_pin || newNumericPin()}"></label>
+                        <label>E-posta<input name="vm_email" value="${row.vm_email || ''}"></label>
+                    </fieldset>
+                    <label class="extension-wide">Follow me (dahililer, virgül)<input name="followme" value="${row.followme || ''}" placeholder="121,122"></label>
+                    <fieldset class="fieldset extension-wide">
+                        <legend>Cevaplanmazsa / meşgulse</legend>
+                        <p class="muted">Çalma süresi dolduğunda veya abone meşgul/ulaşılamaz olduğunda seçilen hedefe aktarılır.</p>
+                        ${this.destPair('fallback_type', 'fallback_dest', fallbackType, fallbackDest)}
+                    </fieldset>
+                    </section>
+                    <section class="extension-tab-panel" id="extensionPanel-recording" data-extension-panel="recording" role="tabpanel" aria-labelledby="extensionTab-recording" hidden>
+                    ${this.recordingOptionsFieldset(row)}
+                    </section>
+                    <section class="extension-tab-panel" id="extensionPanel-privacy" data-extension-panel="privacy" role="tabpanel" aria-labelledby="extensionTab-privacy" hidden>
+                    <fieldset class="fieldset" data-extension-tech="pjsip" id="extensionCallerPrivacy"><legend>Numara Gizleme</legend>
+                        <label><input type="checkbox" name="mask_incoming_number" ${row.mask_incoming_number ? 'checked' : ''}> Gelen çağrı numarasını gizle</label>
+                        <label><input type="checkbox" name="mask_outgoing_number" ${row.mask_outgoing_number ? 'checked' : ''}> Giden çağrı numarasını gizle</label>
+                        <label><input type="checkbox" name="show_short_numbers" ${row.show_short_numbers !== false ? 'checked' : ''}> 7 hane ve altını göster</label>
+                        <small class="muted">Bu seçenek varsayılan olarak açıktır. Kapatılırsa 7 hane ve altındaki numaraların tamamı, daha uzun numaraların ise son 4 hanesi gizlenir. Tuşlanan giden numara arama başlayana kadar görünür.</small>
+                    </fieldset>
+                    </section>
+                    <section class="extension-tab-panel" id="extensionPanel-advanced" data-extension-panel="advanced" role="tabpanel" aria-labelledby="extensionTab-advanced" hidden>
+                    <fieldset class="fieldset" data-extension-tech="pjsip"><legend>CRM</legend>
+                        <label>CRM otomatik açma
+                            <select name="crm_trigger">
+                                <option value="inherit" ${row.crm_trigger === 'inherit' ? 'selected' : ''}>Firma ayarını kullan</option>
+                                <option value="enabled" ${row.crm_trigger === 'enabled' ? 'selected' : ''}>Açık</option>
+                                <option value="disabled" ${(row.crm_trigger || 'disabled') === 'disabled' ? 'selected' : ''}>Kapalı</option>
+                            </select>
+                        </label>
+                    </fieldset>
+                    <span data-extension-tech="pjsip" class="extension-wide">${this.languageField(row.language || 'tr', 'Abone dili')}</span>
+                    <label data-extension-tech="pjsip">Qualify (sn, 0=kapalı)<input name="qualify" type="number" min="0" value="${row.qualify ?? 60}"></label>
+                    </section>
+                    </div>
+                    <div class="modal-actions extension-form-footer">
                         <button class="btn" type="button" id="c">Vazgeç</button>
                         <button class="btn primary">Kaydet</button>
                     </div>
@@ -712,6 +821,39 @@ const Astera = {
             `, { closeOnBackdrop: false });
             this.bindDestPairs();
             const form = document.getElementById('f');
+            const extensionTabs = form.querySelectorAll('[data-extension-tab]');
+            const extensionPanels = form.querySelectorAll('[data-extension-panel]');
+            const activeExtensionTab = { current: 'general' };
+            const showExtensionTab = (tabId) => {
+                activeExtensionTab.current = tabId;
+                extensionTabs.forEach((tab) => {
+                    const active = tab.dataset.extensionTab === tabId;
+                    tab.classList.toggle('active', active);
+                    tab.setAttribute('aria-selected', active ? 'true' : 'false');
+                    tab.tabIndex = active ? 0 : -1;
+                });
+                extensionPanels.forEach((panel) => {
+                    panel.hidden = panel.dataset.extensionPanel !== tabId;
+                });
+            };
+            extensionTabs.forEach((tab, index) => {
+                tab.tabIndex = tab.classList.contains('active') ? 0 : -1;
+                tab.addEventListener('click', () => showExtensionTab(tab.dataset.extensionTab));
+                tab.addEventListener('keydown', (event) => {
+                    const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+                    if (!keys.includes(event.key)) return;
+                    event.preventDefault();
+                    const tabs = [...extensionTabs];
+                    let next = index;
+                    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length;
+                    if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length;
+                    if (event.key === 'Home') next = 0;
+                    if (event.key === 'End') next = tabs.length - 1;
+                    tabs[next].focus();
+                    showExtensionTab(tabs[next].dataset.extensionTab);
+                });
+            });
+            showExtensionTab('general');
             const copyPasswordButton = document.getElementById('copyExtensionPassword');
             if (copyPasswordButton) {
                 copyPasswordButton.onclick = async () => {
@@ -743,6 +885,7 @@ const Astera = {
             const deptInput = form.querySelector('[name="dept"]');
             const technologyInput = document.getElementById('extensionTechnology');
             const dahdiGroupInput = document.getElementById('extensionDahdiGroup');
+            const callerPrivacy = document.getElementById('extensionCallerPrivacy');
             const initialAllowedRoutes = Array.isArray(row.outbound_routes)
                 ? row.outbound_routes.map(String)
                 : (row.outbound_enabled === false ? [] : null);
@@ -796,11 +939,19 @@ const Astera = {
                         && (!row.exten || technology === 'dahdi');
                 }
                 dahdiGroupInput.required = selectedTechnology === 'dahdi';
+                const selectedPhoneMode = form.querySelector('[name="phone_modes"]:checked')?.value;
+                if (callerPrivacy) {
+                    callerPrivacy.hidden = selectedTechnology !== 'pjsip'
+                        || selectedPhoneMode === 'desk_phone';
+                }
             };
             renderOutboundRoutes(Boolean(row.exten));
             renderDahdiGroups(Boolean(row.exten));
             applyTechnology();
             technologyInput.addEventListener('change', applyTechnology);
+            form.querySelectorAll('[name="phone_modes"]').forEach((input) => {
+                input.addEventListener('change', applyTechnology);
+            });
             if (deptInput && deptInput.tagName === 'SELECT') {
                 deptInput.addEventListener('change', () => {
                     renderOutboundRoutes(false);
@@ -814,6 +965,20 @@ const Astera = {
                 {},
                 { skipUnchanged: Boolean(row.exten) }
             );
+            const submitHandler = form.onsubmit;
+            form.onsubmit = async (event) => {
+                if (!form.reportValidity()) {
+                    event.preventDefault();
+                    const invalid = form.querySelector(':invalid');
+                    const panel = invalid?.closest('[data-extension-panel]');
+                    if (panel?.dataset.extensionPanel) {
+                        showExtensionTab(panel.dataset.extensionPanel);
+                        invalid?.focus();
+                    }
+                    return;
+                }
+                return submitHandler(event);
+            };
         };
         document.getElementById('addExt').onclick = () => {
             if (!(window.ASTERA.dept || (window.ASTERA.depts || []).length)) return this.toast('Önce firma ekleyin', true);
@@ -828,7 +993,7 @@ const Astera = {
                 <form id="extensionImportForm">
                     ${this.deptField()}
                     <label>CSV dosyası<input name="file" type="file" accept=".csv,text/csv" required></label>
-                    <p class="muted tiny">Zorunlu sütun: <code>dahili</code>. <code>abone_turu</code>: PJSIP, DAHDI veya CUSTOM. Çağrı toplama gruplarını <code>1,3,5</code> biçiminde yazabilirsiniz. PJSIP için en az 8 karakter parola gerekir.</p>
+                    <p class="muted tiny">Zorunlu sütun: <code>dahili</code>. <code>did</code> doluysa aboneye yönlenen gelen çağrı kuralı otomatik oluşturulur. <code>abone_turu</code>: PJSIP, DAHDI veya CUSTOM.</p>
                     <div id="extensionImportConflicts"></div>
                     <div class="modal-actions">
                         <button class="btn" type="button" id="downloadExtensionTemplate">Örnek CSV</button>
@@ -839,10 +1004,10 @@ const Astera = {
             `, { closeOnBackdrop: false });
             document.getElementById('c').onclick = () => this.closeModal();
             document.getElementById('downloadExtensionTemplate').onclick = () => {
-                const csv = '\uFEFFdahili;ad;abone_turu;sip_kullanici;auth_kullanici;parola;dahdi_grup;dahdi_hedef;custom_hedef;dis_arama;telefon;kayit;kodekler;cagri_toplama_gruplari;cevaplanmazsa_mesgulse_tur;cevaplanmazsa_mesgulse_hedef\r\n'
-                    + '101;Muhasebe;PJSIP;101;;GucluParola101;;;;evet;softphone;evet;alaw,ulaw;1,3,5;ivr;8502\r\n'
-                    + '201;PRI Oda;DAHDI;;;;;g3/201;;hayir;dahdi;hayir;;1;ivr;8502\r\n'
-                    + '301;Özel Kanal;CUSTOM;;;;;;local/301@from-alcatel;hayir;custom;hayir;;1;ivr;8502\r\n';
+                const csv = '\uFEFFdahili;ad;abone_turu;did;giden_cid;sip_kullanici;auth_kullanici;parola;dahdi_grup;dahdi_hedef;custom_hedef;dis_arama;telefon;kayit;kodekler;cagri_toplama_gruplari;cevaplanmazsa_mesgulse_tur;cevaplanmazsa_mesgulse_hedef\r\n'
+                    + '101;Muhasebe;PJSIP;908503338101;8503338101;101;;GucluParola101;;;;evet;softphone;evet;alaw,ulaw;1,3,5;ivr;8502\r\n'
+                    + '201;PRI Oda;DAHDI;908503338201;;;;;g3/201;;hayir;dahdi;hayir;;1;ivr;8502\r\n'
+                    + '301;Özel Kanal;CUSTOM;+301;;;;;;PJSIP/301@ALCATEL;hayir;custom;hayir;;1;ivr;8502\r\n';
                 const link = document.createElement('a');
                 link.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
                 link.download = 'abone-import-ornek.csv';
@@ -931,6 +1096,7 @@ const Astera = {
             };
             const headers = [
                 'firma', 'dahili', 'ad', 'abone_turu',
+                'did', 'Giden_CID',
                 'sip_kullanici', 'auth_kullanici', 'parola',
                 'dahdi_grup', 'dahdi_hedef', 'custom_hedef',
                 'telefon', 'crm', 'dis_arama', 'giden_arama_kurallari',
@@ -952,6 +1118,7 @@ const Astera = {
                 return [
                     departmentNames.get(String(row.dept || '')) || row.dept || '',
                     row.exten || '', row.name || '', technology.toUpperCase(),
+                    row.did || '', row.cid_num || '',
                     technology === 'pjsip' ? (row.sipuser || row.exten || '') : '',
                     technology === 'pjsip' ? (row.authuser || row.sipuser || row.exten || '') : '',
                     technology === 'pjsip' ? (row.password || '') : '',
@@ -1013,12 +1180,9 @@ const Astera = {
                             ${routes.length ? routes.map((route) => `<label><input type="checkbox" name="outbound_routes" value="${escape(route.id)}" ${selectedRoutes.has(String(route.id)) ? 'checked' : ''}> ${escape(route.name || route.id)}</label>`).join('') : '<span class="muted">Bu firmada çıkış kuralı yok.</span>'}
                         </div>
                     </fieldset>
-                    <fieldset class="fieldset bulk-feature-group">
-                        <legend><label><input type="checkbox" name="features" value="recording"> Ses kaydı</label></legend>
-                        <label><input type="checkbox" name="record" ${baseline.record ? 'checked' : ''}> Çağrı kaydı açık</label>
-                        <label>Format<select name="record_format">
-                            ${['wav', 'gsm', 'ulaw'].map((format) => `<option value="${format}" ${(baseline.record_format || 'wav') === format ? 'selected' : ''}>${format.toUpperCase()}</option>`).join('')}
-                        </select></label>
+                    <fieldset class="fieldset bulk-feature-group extension-wide">
+                        <legend><label><input type="checkbox" name="features" value="recording"> Kayıt seçenekleri</label></legend>
+                        ${this.recordingOptionsFieldset(baseline)}
                     </fieldset>
                     <fieldset class="fieldset bulk-feature-group">
                         <legend><label><input type="checkbox" name="features" value="voicemail"> Mesaj Kutusu</label></legend>
@@ -1082,7 +1246,6 @@ const Astera = {
                 data.target_ids = targetIds;
                 data.outbound_routes = [...form.querySelectorAll('[name="outbound_routes"]:checked')].map((input) => input.value);
                 data.codecs = [...form.querySelectorAll('[name="codecs"]:checked')].map((input) => input.value);
-                data.record = form.querySelector('[name="record"]').checked ? '1' : '';
                 data.vm_enabled = form.querySelector('[name="vm_enabled"]').checked ? '1' : '';
                 const saveButton = form.querySelector('button[type="submit"]');
                 saveButton.disabled = true;
@@ -1356,11 +1519,11 @@ const Astera = {
                     <p class="muted"><strong>Kayıtlı trunk:</strong> Kimlik, bağlantı, codec, NAT ve medya ayarları bu trunk için ayrı ayrı kaydedilir.</p>
                     <label>Gelen çağrı işleme
                         <select name="inbound_mode">
-                            <option value="routes" ${inboundMode === 'routes' ? 'selected' : ''}>Gelen çağrı kurallarını kullan</option>
-                            <option value="direct" ${inboundMode === 'direct' ? 'selected' : ''}>Dahilileri doğrudan ara (PBX bağlantısı)</option>
+                            <option value="routes" ${inboundMode === 'routes' ? 'selected' : ''}>PSTN — Gelen kuralları (from-pstn)</option>
+                            <option value="direct" ${inboundMode === 'direct' ? 'selected' : ''}>Internal — Dahili gibi işle (firma context’i)</option>
                         </select>
                     </label>
-                    <p class="muted">Telekom/SIP operatörü için “Gelen çağrı kuralları”, Alcatel veya başka bir PBX doğrudan dahili gönderiyorsa “Dahilileri doğrudan ara” seçin.</p>
+                    <p class="muted">Telekom/SIP operatörü için PSTN; Alcatel veya başka bir PBX ile santraller arası bağlantı için Internal seçin. Internal çağrı tenant güvenliği korunarak firmanın from-trunk context’inden dahili planına alınır.</p>
                     <label>Sunucu / IP<input name="host" required value="${row.host || ''}"></label>
                     <label>Gelen SIP kaynak IP’leri
                         <input name="identify_matches" value="${(row.identify_matches || []).join(', ')}" placeholder="Örn. 10.0.0.2, 85.111.24.0/24">
@@ -1964,6 +2127,9 @@ const Astera = {
             }
             const deptId = row.dept || window.ASTERA.dept || '';
             const dept = (window.ASTERA.depts || []).find((item) => item.id === deptId) || {};
+            const recordEnabled = Object.prototype.hasOwnProperty.call(row, 'record')
+                ? Boolean(row.record)
+                : Boolean(dept.record);
             const mohOptions = (selectedDept, selectedPath = '') => {
                 const options = mohFiles
                     .filter((file) => !selectedDept || file.dept === selectedDept)
@@ -1971,12 +2137,10 @@ const Astera = {
                     .join('');
                 return `<option value="" ${selectedPath ? '' : 'selected'}>Departman müziği (yoksa default)</option>${options}`;
             };
-            const recordEnabled = row.record ?? dept.record ?? true;
             const selectedStrategy = row.strategy || 'linear';
             const st = Object.entries(strategies).map(([k, v]) =>
                 `<option value="${k}" ${selectedStrategy === k ? 'selected' : ''}>${v}</option>`
             ).join('');
-            const localId = row.id ? String(row.id).split('-').slice(1).join('-') || row.id : '';
             this.modal(`
                 <h3>${editing ? 'Kuyruk düzenle' : (isCopy ? 'Kuyruk çoğalt' : 'Kuyruk ekle')}</h3>
                 <form id="f" class="queue-form">
@@ -1984,10 +2148,14 @@ const Astera = {
                     <fieldset class="fieldset">
                         <legend>Temel ayarlar</legend>
                         <div class="grid-2">
-                            <label>Kimlik<input name="id" required value="${row.id || localId}" ${editing ? 'readonly' : ''} placeholder="destek"></label>
+                            <label>Kimlik<input name="id" value="${editing ? row.id : ''}" readonly placeholder="Tenant ID + kuyruk numarası">
+                                <small class="muted">${editing ? 'Kalıcı kuyruk kimliği' : 'Örnek: Tenant 120 + kuyruk 8001 = 1208001'}</small>
+                            </label>
                             <label>Kuyruk adı<input name="name" value="${row.name || ''}" placeholder="Satış kuyruğu"></label>
                             ${this.languageField(row.language || 'tr')}
-                            <label>Dahili numarası<input name="exten" ${isCopy ? 'readonly' : 'required'} value="${row.exten || ''}" placeholder="${isCopy ? 'Kaydedildiğinde otomatik atanır' : '8001'}"></label>
+                            <label>Kuyruk numarası<input name="exten" required ${editing ? 'readonly' : ''} value="${row.exten || ''}" placeholder="8001" inputmode="numeric" pattern="[0-9]{2,10}">
+                                <small class="muted">${editing ? 'Kayıtlı kuyruk numarası' : 'Kuyruk numarasını siz girin; daha önce kullanılmış olamaz.'}</small>
+                            </label>
                             <label>Dağıtım stratejisi<select name="strategy">${st}</select></label>
                             <label>Üye çalma süresi (sn)<input name="timeout" type="number" min="5" value="${row.timeout ?? 20}"></label>
                             <label>Tekrar deneme aralığı (sn)<input name="retry" type="number" min="1" max="60" value="${row.retry ?? 5}"></label>
@@ -2025,7 +2193,7 @@ const Astera = {
                         <label>Manuel üye listesi
                             <textarea id="queueMemberManual" rows="5"
                                 placeholder="121,1&#10;122,1&#10;123,2&#10;905307711717#,1"></textarea>
-                            <small>Her satıra <strong>dahili,öncelik</strong> yazın. Dış numaranın sonuna <strong>#</strong> koyun.</small>
+                            <small>Her satıra <strong>numara,öncelik</strong> yazın. Numaranın Astera abonesi olması gerekmez. Dış numaranın sonuna <strong>#</strong> koyun.</small>
                         </label>
                         <div id="queueMembers" hidden></div>
                         <p class="tiny muted"><strong>Satır sırası</strong> aranma sırasıdır. Silmek için satırı kaldırın. Öncelik 1 önce; uygun değilse 2, ardından 3 aranır.</p>
@@ -2143,9 +2311,9 @@ const Astera = {
                 return exts.filter((extension) => !dept || extension.dept === dept);
             };
             const renderMembers = () => {
-                const list = availableMembers();
-                const byNumber = new Map(list.map((extension) => [String(extension.exten), extension]));
-                members = members.filter((member) => byNumber.has(member) || /^[0-9]{7,20}#$/.test(member));
+                members = members.filter((member) =>
+                    /^(?:[0-9]{2,20}|[0-9]{7,20}#)$/.test(member)
+                );
                 memberBox.innerHTML = members.map((member) =>
                     `<input type="checkbox" name="members" value="${esc(member)}" checked>`
                 ).join('');
@@ -2165,19 +2333,17 @@ const Astera = {
                 return value.replace(/\D/g, '');
             };
             const applyManualMembers = () => {
-                const list = availableMembers();
-                const internalNumbers = new Set(list.map((extension) => String(extension.exten)));
                 const nextMembers = [];
                 const nextPenalties = {};
                 const entries = memberManual.value.split(/\s+/).map((entry) => entry.trim()).filter(Boolean);
                 for (const entry of entries) {
                     const [rawMember, rawPenalty = '1'] = entry.split(',', 2);
-                    const member = normalizeMember(rawMember);
-                    if (!member || (!internalNumbers.has(member) && !/^[0-9]{7,20}#$/.test(member))) {
+                    if (!/^(?:[0-9]{2,20}|[0-9]{7,20}#)$/.test(rawMember)) {
                         this.toast('Geçersiz üye: ' + rawMember, true);
                         memberManual.focus();
                         return false;
                     }
+                    const member = normalizeMember(rawMember);
                     if (!nextMembers.includes(member)) nextMembers.push(member);
                     nextPenalties[member] = Math.max(1, Math.min(99, Number.parseInt(rawPenalty, 10) || 1));
                 }
@@ -2264,8 +2430,15 @@ const Astera = {
                         ${this.deptField(initialDept)}
                         <input type="hidden" name="id" value="${esc(row.id || '')}">
                         <div class="grid-2">
-                            <label>Ring grup dahili
-                                <input value="${esc(row.exten || 'Kaydedildiğinde 8600’den başlayan boş numara atanır')}" readonly>
+                            <label>Kimlik
+                                <input value="${esc(editing ? row.id : '')}" readonly placeholder="Tenant ID + ring grup numarası">
+                                <small class="muted">${editing ? 'Kalıcı ring grup kimliği' : 'Örnek: Tenant 120 + grup 8100 = 1208100'}</small>
+                            </label>
+                            <label>Ring grup numarası
+                                <input name="exten" required ${editing ? 'readonly' : ''}
+                                    value="${esc(row.exten || '')}" placeholder="8100"
+                                    inputmode="numeric" pattern="[0-9]{2,10}">
+                                <small class="muted">${editing ? 'Kayıtlı ring grup numarası' : 'Numarayı siz girin; daha önce kullanılmış olamaz.'}</small>
                             </label>
                             <label>Ad<input name="name" value="${esc(row.name || '')}" required></label>
                             <label>Açıklama<textarea name="description" placeholder="Grup açıklaması">${esc(row.description || '')}</textarea></label>
@@ -2532,9 +2705,12 @@ const Astera = {
             const selectedDept = () => form.querySelector('[name="dept"]')?.value || row.dept || window.ASTERA.dept;
             const tenantDestinationItems = (type) => {
                 const dept = String(selectedDept() || '');
-                return ((window.ASTERA.dests || {})[type] || []).filter((item) =>
-                    type === 'hangup' || String(item.id) === dept || String(item.id).startsWith(dept + '-')
-                );
+                return ((window.ASTERA.dests || {})[type] || []).filter((item) => {
+                    if (type === 'hangup') return true;
+                    const itemDept = String(item.dept || '');
+                    if (itemDept !== '') return itemDept === dept;
+                    return String(item.id) === dept || String(item.id).startsWith(dept + '-');
+                });
             };
             const renderDestinationPair = (pair, wanted = '') => {
                 const typeSelect = pair.querySelector('.dest-type');
@@ -2776,7 +2952,10 @@ const Astera = {
                         manual.hidden = !isExternal;
                         if (isExternal) return;
                         const items = ((window.ASTERA.dests || {})[typeSelect.value] || []).filter((item) =>
-                            typeSelect.value === 'hangup' || String(item.id) === dept || String(item.id).startsWith(dept + '-')
+                            typeSelect.value === 'hangup'
+                            || (String(item.dept || '') !== ''
+                                ? String(item.dept) === dept
+                                : String(item.id) === dept || String(item.id).startsWith(dept + '-'))
                         );
                         destinationSelect.innerHTML = items.map((item) =>
                             `<option value="${esc(item.id)}">${esc(item.label)}</option>`
@@ -4185,6 +4364,11 @@ const Astera = {
                 const input = field.querySelector('[name="custom_dial_template"]');
                 if (input) input.required = selected === 'custom';
             });
+            form.querySelectorAll('[data-bulk-alcatel]').forEach((field) => {
+                field.hidden = selected !== 'alcatel_ip';
+                const input = field.querySelector('[name="custom_trunk_id"]');
+                if (input) input.required = selected === 'alcatel_ip';
+            });
         };
         technology?.addEventListener('change', syncTechnologyFields);
         syncTechnologyFields();
@@ -4192,6 +4376,7 @@ const Astera = {
             e.preventDefault();
             const data = Object.fromEntries(new FormData(form).entries());
             data.password = form.querySelector('[name="password"]')?.value || '';
+            data.auth_same_as_sip = form.querySelector('[name="auth_same_as_sip"]')?.checked ? '1' : '';
             data.vm_enabled = form.querySelector('[name="vm_enabled"]')?.checked ? '1' : '';
             data.outbound_enabled = form.querySelector('[name="outbound_enabled"]')?.checked ? '1' : '';
             if (!window.ASTERA.dept) return this.toast('Üstten bir firma seçin', true);
