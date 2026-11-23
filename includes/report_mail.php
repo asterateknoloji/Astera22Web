@@ -619,17 +619,23 @@ function report_mail_build_document(string $reportType, string $deptId, array $f
     if ($reportType === 'queue_missed') {
         $result = queue_missed_report_rows($deptId, $filters);
         $rows = $result['rows'];
+        $analytics = queue_missed_report_analytics($deptId, $filters, $rows);
         if ($format === 'pdf') {
             return [
                 'filename' => 'kuyruk-kacan-' . $stamp . '.pdf',
                 'mime' => 'application/pdf',
-                'content' => queue_missed_report_build_pdf($rows, $filters, (int) $result['total']),
+                'content' => queue_missed_report_build_pdf(
+                    $rows,
+                    $filters,
+                    (int) $result['total'],
+                    $analytics
+                ),
             ];
         }
         return [
             'filename' => 'kuyruk-kacan-' . $stamp . '.csv',
             'mime' => 'text/csv; charset=UTF-8',
-            'content' => queue_missed_report_build_csv($rows),
+            'content' => queue_missed_report_build_csv($rows, $analytics),
         ];
     }
     throw new RuntimeException('Desteklenmeyen rapor türü: ' . $reportType);

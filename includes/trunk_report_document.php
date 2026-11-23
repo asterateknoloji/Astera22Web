@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/helpers.php';
+require_once __DIR__ . '/pdf_unicode.php';
 
 function trunk_report_totals(array $rows): array
 {
@@ -104,9 +105,7 @@ function trunk_report_build_csv(array $report, array $filters): string
 
 function trunk_pdf_text(string $text): string
 {
-    $encoded = iconv('UTF-8', 'Windows-1254//TRANSLIT', $text);
-    $encoded = $encoded === false ? $text : $encoded;
-    return str_replace(['\\', '(', ')', "\r", "\n"], ['\\\\', '\\(', '\\)', ' ', ' '], $encoded);
+    return pdf_unicode_text($text);
 }
 
 function trunk_pdf_cell(string $value, int $length): string
@@ -115,6 +114,11 @@ function trunk_pdf_cell(string $value, int $length): string
         $value = mb_substr($value, 0, max(1, $length - 1), 'UTF-8') . '…';
     }
     return trunk_pdf_text($value);
+}
+
+function trunk_report_pdf_font(array &$objects, int $pageCount): void
+{
+    pdf_unicode_font_objects($objects, $pageCount);
 }
 
 function trunk_report_build_pdf(array $report, array $filters): string
@@ -152,18 +156,16 @@ function trunk_report_build_pdf(array $report, array $filters): string
         $kids[] = (4 + ($index * 2)) . ' 0 R';
     }
     $objects[2] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . count($pageChunks) . ' >>';
-    $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica '
-        . '/Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding '
-        . '/Differences [208 /Gbreve 221 /Idotaccent 222 /Scedilla 240 /gbreve 253 /dotlessi 254 /scedilla] >> >>';
+    trunk_report_pdf_font($objects, count($pageChunks));
     $dateFrom = (string) ($filters['date_from'] ?? '');
     $dateTo = (string) ($filters['date_to'] ?? '');
     foreach ($pageChunks as $pageIndex => $pageLines) {
         $pageId = 4 + ($pageIndex * 2);
         $contentId = $pageId + 1;
-        $stream = "BT /F1 15 Tf 24 565 Td (" . trunk_pdf_text('Trunk Raporu') . ") Tj ET\n";
+        $stream = "BT /F1 15 Tf 24 565 Td <" . trunk_pdf_text('Trunk Raporu') . "> Tj ET\n";
         $subtitle = ($dateFrom ?: 'Tümü') . ' - ' . ($dateTo ?: 'Tümü')
             . '  |  Sayfa ' . ($pageIndex + 1) . '/' . count($pageChunks);
-        $stream .= "BT /F1 8 Tf 24 548 Td (" . trunk_pdf_text($subtitle) . ") Tj ET\n";
+        $stream .= "BT /F1 8 Tf 24 548 Td <" . trunk_pdf_text($subtitle) . "> Tj ET\n";
         $y = 523;
         foreach ($pageLines as $line) {
             $type = (string) ($line['type'] ?? '');
@@ -173,7 +175,7 @@ function trunk_report_build_pdf(array $report, array $filters): string
             }
             if ($type === 'section') {
                 $stream .= sprintf(
-                    "BT /F1 10 Tf 24 %.2F Td (%s) Tj ET\n",
+                    "BT /F1 10 Tf 24 %.2F Td <%s> Tj ET\n",
                     $y,
                     trunk_pdf_text((string) ($line['title'] ?? ''))
                 );
@@ -186,7 +188,7 @@ function trunk_report_build_pdf(array $report, array $filters): string
             $x = 24;
             foreach ($columns as $columnIndex => [$label, $length, $width]) {
                 $stream .= sprintf(
-                    "BT /F1 %s Tf %.2F %.2F Td (%s) Tj ET\n",
+                    "BT /F1 %s Tf %.2F %.2F Td <%s> Tj ET\n",
                     in_array($type, ['header', 'total'], true) ? '8' : '7.5',
                     $x,
                     $y,

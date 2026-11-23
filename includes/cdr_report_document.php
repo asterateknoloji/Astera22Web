@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/helpers.php';
+require_once __DIR__ . '/pdf_unicode.php';
 
 function cdr_report_description(array $row): string
 {
@@ -53,7 +54,7 @@ function cdr_report_values(array $row, ?string $deptId): array
     return [
         (string) (($row['accountcode'] ?? '') ?: ($row['userfield'] ?? '')),
         (string) ($row['start'] ?? ''),
-        (string) ($row['src'] ?? ''),
+        pbx_cdr_display_source($row, $deptId),
         cdr_report_internal($row, $deptId),
         (string) ($row['dst'] ?? ''),
         implode(' / ', $trunks),
@@ -136,9 +137,7 @@ function cdr_report_build_csv(array $rows, ?string $deptId): string
 
 function cdr_report_pdf_text(string $text): string
 {
-    $encoded = iconv('UTF-8', 'Windows-1254//TRANSLIT', $text);
-    $encoded = $encoded === false ? $text : $encoded;
-    return str_replace(['\\', '(', ')', "\r", "\n"], ['\\\\', '\\(', '\\)', ' ', ' '], $encoded);
+    return pdf_unicode_text($text);
 }
 
 function cdr_report_pdf_cell(string $value, int $length): string
@@ -147,6 +146,11 @@ function cdr_report_pdf_cell(string $value, int $length): string
         $value = mb_substr($value, 0, max(1, $length - 1), 'UTF-8') . '…';
     }
     return cdr_report_pdf_text($value);
+}
+
+function cdr_report_pdf_font(array &$objects, int $pageCount): void
+{
+    pdf_unicode_font_objects($objects, $pageCount);
 }
 
 function cdr_report_build_pdf(array $rows, array $filters, ?string $deptId, int $totalCount): string
@@ -174,19 +178,17 @@ function cdr_report_build_pdf(array $rows, array $filters, ?string $deptId, int 
         $kids[] = (4 + ($index * 2)) . ' 0 R';
     }
     $objects[2] = '<< /Type /Pages /Kids [' . implode(' ', $kids) . '] /Count ' . $pageCount . ' >>';
-    $objects[3] = '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica '
-        . '/Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding '
-        . '/Differences [208 /Gbreve 221 /Idotaccent 222 /Scedilla 240 /gbreve 253 /dotlessi 254 /scedilla] >> >>';
+    cdr_report_pdf_font($objects, $pageCount);
     foreach ($pageChunks as $pageIndex => $pageRows) {
         $pageId = 4 + ($pageIndex * 2);
         $contentId = $pageId + 1;
-        $stream = "BT /F1 13 Tf 18 568 Td (" . cdr_report_pdf_text('CDR Çağrı Raporu') . ") Tj ET\n";
+        $stream = "BT /F1 13 Tf 18 568 Td <" . cdr_report_pdf_text('CDR Çağrı Raporu') . "> Tj ET\n";
         $subtitle = ($filters['date_from'] ?? '') . ' - ' . ($filters['date_to'] ?? '')
             . '  |  ' . $totalCount . ' kayıt  |  Sayfa ' . ($pageIndex + 1) . '/' . $pageCount;
-        $stream .= "BT /F1 8 Tf 18 552 Td (" . cdr_report_pdf_text($subtitle) . ") Tj ET\n";
+        $stream .= "BT /F1 8 Tf 18 552 Td <" . cdr_report_pdf_text($subtitle) . "> Tj ET\n";
         $x = 18;
         foreach ($columns as [$label, $length, $width]) {
-            $stream .= sprintf("BT /F1 7 Tf %.2F 535 Td (%s) Tj ET\n", $x, cdr_report_pdf_text($label));
+            $stream .= sprintf("BT /F1 7 Tf %.2F 535 Td <%s> Tj ET\n", $x, cdr_report_pdf_text($label));
             $x += $width;
         }
         $stream .= "0.5 w 18 530 m 824 530 l S\n";
@@ -200,7 +202,7 @@ function cdr_report_build_pdf(array $rows, array $filters, ?string $deptId, int 
             $x = 18;
             foreach ($columns as $columnIndex => [$label, $length, $width]) {
                 $stream .= sprintf(
-                    "BT /F1 6.5 Tf %.2F %.2F Td (%s) Tj ET\n",
+                    "BT /F1 6.5 Tf %.2F %.2F Td <%s> Tj ET\n",
                     $x,
                     $y,
                     cdr_report_pdf_cell((string) ($display[$columnIndex] ?? ''), $length)
