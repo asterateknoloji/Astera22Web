@@ -1,5 +1,9 @@
 <?php
 $webphoneMode = !empty($webphoneMode);
+$webphoneAdminMode = !empty($webphoneAdminMode);
+$agentDashboardMode = !empty($agentDashboardMode);
+$assetPrefix = isset($assetPrefix) ? (string) $assetPrefix : 'assets/';
+$rootPrefix = isset($rootPrefix) ? (string) $rootPrefix : '';
 if ($webphoneMode && !empty($webphoneExtension) && is_array($webphoneExtension)) {
     $rows = [$webphoneExtension];
     $pre = (string) ($webphoneExtension['exten'] ?? '');
@@ -24,7 +28,7 @@ $keys = [
 ];
 ?>
 <?php if (!$rtcRows): ?>
-    <p class="banner">Önce <a href="index.php?p=extensions">Dahili</a> sayfasında bir aboneyi düzenleyip <strong>WebRTC</strong> kutusunu işaretleyin.</p>
+    <p class="banner">Önce <a href="<?= e($rootPrefix) ?>index.php?p=extensions">Dahili</a> sayfasında bir aboneyi düzenleyip <strong>WebRTC</strong> kutusunu işaretleyin.</p>
 <?php endif; ?>
 
 <div class="sip-wrap">
@@ -33,15 +37,19 @@ $keys = [
         <header class="sip-title">
             <span class="sip-caption">ASTERA — <span id="sipTitleExt">telefon</span></span>
             <select id="rtcExt" class="sip-acct" <?= $rtcRows ? '' : 'disabled' ?> title="Hesap"
-                <?= $webphoneMode ? 'hidden aria-hidden="true"' : '' ?>>
+                <?= $webphoneMode && !$webphoneAdminMode ? 'hidden aria-hidden="true"' : '' ?>>
                 <option value="">Abone</option>
                 <?php foreach ($rtcRows as $row): ?>
                     <option value="<?= e($row['exten']) ?>"
+                        data-id="<?= e($row['id'] ?? '') ?>"
                         data-sip="<?= e($row['sipuser'] ?? $row['exten']) ?>"
                         data-auth="<?= e($row['authuser'] ?? $row['sipuser'] ?? $row['exten']) ?>"
                         data-pass="<?= e($row['password'] ?? '') ?>"
                         data-name="<?= e($row['name'] ?? $row['exten']) ?>"
                         data-dept="<?= e($row['dept'] ?? '') ?>"
+                        data-mask-incoming="<?= !empty($row['mask_incoming_number']) ? '1' : '0' ?>"
+                        data-mask-outgoing="<?= !empty($row['mask_outgoing_number']) ? '1' : '0' ?>"
+                        data-show-short="<?= !array_key_exists('show_short_numbers', $row) || !empty($row['show_short_numbers']) ? '1' : '0' ?>"
                         <?= $pre !== '' && $pre === (string) $row['exten'] ? 'selected' : '' ?>>
                         <?= e($row['exten'] . ' · ' . ($row['name'] ?? '') . ($showDept ? ' (' . dept_name((string) $row['dept']) . ')' : '')) ?>
                     </option>
@@ -130,14 +138,15 @@ $keys = [
         <audio id="rtcRemote" autoplay></audio>
     </div>
     <?php if ($webphoneMode): ?>
-        <div class="webphone-phone-controls">
+        <div class="webphone-phone-controls <?= !$agentDashboardMode ? 'with-session' : '' ?>">
             <button class="btn primary" type="button" id="rtcConnect" <?= $rtcRows ? '' : 'disabled' ?>>Bağlan</button>
             <button class="btn" type="button" id="rtcDisconnect" disabled>Kopar</button>
+            <?php if (!$agentDashboardMode && !$webphoneAdminMode): ?>
             <form method="post">
                 <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
                 <button class="btn" type="submit" name="logout" value="1">Çıkış yap</button>
             </form>
-            <a class="btn" href="crm_popup.php" target="astera-crm" rel="opener">Müşteri Kartları</a>
+            <?php endif; ?>
         </div>
         <p class="webphone-phone-note">
             AA = gelen çağrıyı otomatik aç. DND = rahatsız etme (*78 / *79).
@@ -146,6 +155,7 @@ $keys = [
     <?php endif; ?>
     </div>
 
+    <?php if (!$agentDashboardMode): ?>
     <div class="sip-help">
         <?php if ($webphoneMode): ?>
             <div class="blf-board-head">
@@ -196,6 +206,7 @@ $keys = [
             <p class="tiny muted">AA = gelen çağrıyı otomatik aç. DND = rahatsız etme (*78 / *79). Görüşmede tuşlar DTMF gönderir.</p>
         <?php endif; ?>
     </div>
+    <?php endif; ?>
 </div>
 
 <button type="button" id="rtcCall" hidden>Ara</button>
@@ -208,6 +219,10 @@ $keys = [
 
 <script>
 window.ASTERA = window.ASTERA || {};
+<?php if ($webphoneAdminMode): ?>
+window.ASTERA.webphoneAdminMode = true;
+window.ASTERA.webphoneStatusBase = 'webphone_status.php?admin_extension_id=';
+<?php endif; ?>
 window.ASTERA.extIndex = <?= json_encode(array_map(static fn($r) => [
     'exten' => (string) ($r['exten'] ?? ''),
     'dept' => (string) ($r['dept'] ?? ''),
@@ -216,6 +231,8 @@ window.ASTERA.extIndex = <?= json_encode(array_map(static fn($r) => [
     'name' => (string) ($r['name'] ?? ''),
 ], $contacts), JSON_UNESCAPED_UNICODE) ?>;
 </script>
-<script src="assets/js/jssip.min.js?v=312"></script>
-<script src="assets/js/webrtc.js?v=27"></script>
+<script src="<?= e($assetPrefix) ?>js/jssip.min.js?v=312"></script>
+<script src="<?= e($assetPrefix) ?>js/webrtc.js?v=<?= (int) @filemtime(
+    __DIR__ . '/../assets/js/webrtc.js'
+) ?>"></script>
 <script>document.addEventListener('DOMContentLoaded', () => AsteraRtc.init());</script>

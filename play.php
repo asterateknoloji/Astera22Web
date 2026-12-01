@@ -15,6 +15,11 @@ if (empty($_SESSION['user'])) {
 if (empty($_SESSION['user']) && $webphoneDept === '') {
     require_login();
 }
+if ($webphoneDept === '' && !panel_user_can_listen_recordings()) {
+    http_response_code(403);
+    echo 'Ses kaydı dinleme yetkiniz yok';
+    exit;
+}
 
 $relative = str_replace('\\', '/', trim((string) ($_GET['f'] ?? ''), '/'));
 $file = basename($relative);
@@ -30,6 +35,17 @@ if ((!is_super() || $webphoneDept !== '')
     http_response_code(403);
     echo 'Yetkisiz';
     exit;
+}
+if ($webphoneDept === '' && panel_user_allowed_extension_ids() !== null) {
+    $recordingExtension = '';
+    if (preg_match('/-dahili_([0-9A-Za-z_]+)-numara_/', $file, $match) === 1) {
+        $recordingExtension = (string) $match[1];
+    }
+    if ($recordingExtension === '' || !panel_user_can_view_extension($recordingExtension)) {
+        http_response_code(403);
+        echo 'Bu abonenin ses kaydını dinleme yetkiniz yok';
+        exit;
+    }
 }
 
 $code = dept_code_of($dept);

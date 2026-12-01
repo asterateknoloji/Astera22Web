@@ -1,0 +1,24 @@
+[Unit]
+Description=Astera AMI servisi (tek kalıcı AMI oturumu ve canlı durum önbelleği)
+After=network-online.target asterisk.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=astera-panel
+Group=astera-panel
+WorkingDirectory=/var/www/astera
+RuntimeDirectory=astera-ami
+RuntimeDirectoryMode=0750
+ExecStart=/usr/bin/php /var/www/astera/bin/ami_daemon.php
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/run/astera-ami
+
+[Install]
+WantedBy=multi-user.target

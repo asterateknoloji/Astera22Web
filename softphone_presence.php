@@ -62,18 +62,39 @@ if ($dept === '') {
     $respond(['ok' => false, 'error' => 'SIP hesabının firma bilgisi yok'], 422);
 }
 
+$privacy = extension_identity_privacy($extension);
+$urlTrigger = find_by('url_triggers', 'dept', $dept);
+$browserTrigger = browser_url_trigger_payload($urlTrigger ?: null, $extension, $dept);
+if ($browserTrigger) {
+    $browserTrigger['department'] = $dept;
+    $browserTrigger['extension'] = (string) ($extension['exten'] ?? '');
+    $browserTrigger['access_token'] = softphone_crm_token_create($extension);
+}
+
+$extensions = [];
+$presenceOk = false;
 try {
     $status = pbx_blf_status($dept);
     $extensions = array_values(array_map(
-        static fn (array $row): array => [
+        static function (array $row) use ($extension): array {
+            $direction = (string) ($row['direction'] ?? '');
+            $peer = (string) ($row['peer'] ?? '');
+            if ($direction !== '' && extension_identity_masked($extension, $direction)) {
+                $peer = extension_mask_phone_number(
+                    $peer,
+                    extension_identity_privacy($extension)
+                );
+            }
+            return [
             'extension' => (string) ($row['extension'] ?? ''),
             'name' => (string) ($row['name'] ?? ''),
             'state' => (string) ($row['state'] ?? 'offline'),
             'label' => (string) ($row['label'] ?? 'Çevrimdışı'),
-            'peer' => (string) ($row['peer'] ?? ''),
-            'direction' => (string) ($row['direction'] ?? ''),
+            'peer' => $peer,
+            'direction' => $direction,
             'elapsed_seconds' => max(0, (int) ($row['call_age'] ?? 0)),
-        ],
+            ];
+        },
         array_values((array) ($status['extensions'] ?? []))
     ));
     usort(
@@ -81,14 +102,19 @@ try {
         static fn (array $a, array $b): int =>
             strnatcasecmp($a['extension'], $b['extension'])
     );
-    $respond([
-        'ok' => !empty($status['ok']),
-        'source' => 'ami',
-        'extensions' => $extensions,
-    ], !empty($status['ok']) ? 200 : 503);
+    $presenceOk = !empty($status['ok']);
 } catch (Throwable) {
-    $respond(
-        ['ok' => false, 'error' => 'AMI meşguliyet bilgisi alınamadı'],
-        503
-    );
+    $extensions = [];
 }
+
+// CRM yetkisi AMI/meşguliyet bağlantısından bağımsızdır. Böylece AMI geçici
+// olarak erişilemezken bile dahili bazlı CRM açık/kapalı ayarı doğru uygulanır.
+$respond([
+    'ok' => true,
+    'source' => 'ami',
+    'presence_ok' => $presenceOk,
+    'presence_error' => $presenceOk ? null : 'AMI meşguliyet bilgisi alınamadı',
+    'extensions' => $extensions,
+    'url_trigger' => $browserTrigger,
+    'privacy' => $privacy,
+]);
