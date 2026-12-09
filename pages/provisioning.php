@@ -38,11 +38,14 @@ $provisionHost = $requestHost !== '' && $requestHost !== 'localhost'
     : PBX_HOST;
 $baseUrl = 'http://' . PBX_HOST . '/provision/';
 $phonebookUrl = 'http://' . $provisionHost . '/rehber/rehber.xml';
+$gigasetBaseUrl = 'http://' . $provisionHost . '/gigaset';
 $deptPhonebookUrl = null;
+$gigasetDeptQuery = '';
 $activeDeptId = current_dept_id();
 if ($activeDeptId !== null && $activeDeptId !== '') {
     $deptPhonebookUrl = 'http://' . $provisionHost . '/rehber/'
         . rawurlencode(dept_code_of($activeDeptId)) . '/rehber.xml';
+    $gigasetDeptQuery = '?dept=' . rawurlencode(dept_code_of($activeDeptId));
 }
 ?>
 <article class="card provisioning-intro">
@@ -107,6 +110,33 @@ if ($activeDeptId !== null && $activeDeptId !== '') {
             </div>
         </div>
         <?php endif; ?>
+    </div>
+</article>
+
+<article class="card">
+    <h2>Gigaset Uzak Rehber</h2>
+    <p class="muted">
+        Telefonda çevrim içi rehber URL alanına modele uygun adresi yazın.
+        Seçili firmada yalnızca o firmaya ait aboneler ve CRM kayıtları gösterilir.
+    </p>
+    <?php
+    $gigasetDirectories = [
+        ['N870 · Dahili + CRM', $gigasetBaseUrl . '/n870/n870_dahili_directory.php' . $gigasetDeptQuery],
+        ['N720 · Dahili', $gigasetBaseUrl . '/n720/n720_dahili_directory.php' . $gigasetDeptQuery],
+        ['Maxwell · Dahili + harici', $gigasetBaseUrl . '/maxwell/maxwell_dahili_harici_directory.php' . $gigasetDeptQuery],
+    ];
+    ?>
+    <div class="grid-2" style="margin-top:14px">
+        <?php foreach ($gigasetDirectories as [$label, $url]): ?>
+            <div class="provisioning-url">
+                <span><?= e($label) ?></span>
+                <strong><?= e($url) ?></strong>
+                <div class="toolbar-actions" style="margin-top:8px;gap:8px;display:flex;flex-wrap:wrap">
+                    <button class="btn sm" type="button" data-copy="<?= e($url) ?>">Adresi kopyala</button>
+                    <a class="btn sm" href="<?= e($url) ?>" target="_blank" rel="noopener">Rehberi aç/test et</a>
+                </div>
+            </div>
+        <?php endforeach; ?>
     </div>
 </article>
 

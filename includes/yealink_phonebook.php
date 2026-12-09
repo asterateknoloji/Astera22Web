@@ -21,14 +21,23 @@ function yealink_phonebook_network_allowlist(): array
         'ASTERA_PHONEBOOK_NETWORK',
         astera_env('ASTERA_PBX_LOCAL_NET', '192.168.181.0/24')
     );
+    $candidates = preg_split('/\s*,\s*/', trim($raw)) ?: [];
+    if (function_exists('network_settings') && function_exists('network_ipv4_network_cidr')) {
+        foreach (network_settings() as $setting) {
+            $cidr = network_ipv4_network_cidr((string) ($setting['ipv4_cidr'] ?? ''));
+            if ($cidr !== '') {
+                $candidates[] = $cidr;
+            }
+        }
+    }
     $networks = [];
-    foreach (preg_split('/\s*,\s*/', trim($raw)) ?: [] as $part) {
+    foreach ($candidates as $part) {
         $part = trim((string) $part);
         if ($part !== '' && preg_match('/^([0-9]{1,3}\.){3}[0-9]{1,3}\/([0-9]|[12][0-9]|3[0-2])$/D', $part) === 1) {
             $networks[] = $part;
         }
     }
-    return $networks ?: ['192.168.181.0/24'];
+    return $networks ? array_values(array_unique($networks)) : ['192.168.181.0/24'];
 }
 
 function yealink_phonebook_ipv4_in_cidr(string $ip, string $cidr): bool

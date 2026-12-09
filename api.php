@@ -4,6 +4,8 @@ declare(strict_types=1);
 require_once __DIR__ . '/includes/bootstrap.php';
 require_once __DIR__ . '/includes/extension_recording.php';
 require_once __DIR__ . '/includes/extension_did.php';
+require_once __DIR__ . '/includes/extension_import.php';
+require_once __DIR__ . '/includes/callcenter.php';
 
 $action = (string) ($_POST['action'] ?? '');
 $webphoneCrmAccess = false;
@@ -41,25 +43,11 @@ if (!panel_user_can_action($action)) {
 
 function security_networks(string|array $input): array
 {
-    $items = is_array($input) ? $input : preg_split('/[\s,;]+/', $input);
-    $networks = [];
-    foreach ((array) $items as $item) {
-        $item = trim((string) $item);
-        if ($item === '') {
-            continue;
-        }
-        [$ip, $prefix] = array_pad(explode('/', $item, 2), 2, '32');
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) === false
-            || !ctype_digit($prefix) || (int) $prefix < 0 || (int) $prefix > 32) {
-            json_out(['ok' => false, 'error' => 'Geçersiz IPv4/CIDR: ' . $item], 422);
-        }
-        $normalized = $ip . '/' . (int) $prefix;
-        if ($normalized === '0.0.0.0/0') {
-            json_out(['ok' => false, 'error' => 'Tüm interneti kapsayan 0.0.0.0/0 kuralına izin verilmez'], 422);
-        }
-        $networks[$normalized] = true;
+    try {
+        return security_firewall_normalize_networks($input);
+    } catch (InvalidArgumentException $exception) {
+        json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
     }
-    return array_keys($networks);
 }
 
 function network_posted_setting(): array
@@ -679,7 +667,7 @@ try {
             $existing = integration_fidelio_connector($dept);
             $pdo = callcenter_pdo();
             if (!$pdo) {
-                json_out(['ok' => false, 'error' => 'PostgreSQL bağlantısı gerekli'], 503);
+                json_out(['ok' => false, 'error' => 'Veritabanı bağlantısı gerekli'], 503);
             }
             $pdo->beginTransaction();
             try {
@@ -848,7 +836,7 @@ try {
             $existing = integration_syslog_connector($dept);
             $pdo = callcenter_pdo();
             if (!$pdo) {
-                json_out(['ok' => false, 'error' => 'PostgreSQL bağlantısı gerekli'], 503);
+                json_out(['ok' => false, 'error' => 'Veritabanı bağlantısı gerekli'], 503);
             }
             $pdo->beginTransaction();
             try {
@@ -956,7 +944,7 @@ try {
             }
             $retention = max(1, min(100, (int) ($_POST['retention_count'] ?? 10)));
             $scheduleEnabled = backup_bool($_POST['schedule_enabled'] ?? '');
-            $scheduleFrequency = (string) ($_POST['schedule_frequency'] ?? 'daily');
+            $scheduleFrequency = (string) ($_POST['schedule_frequency'] ?? 'monthly');
             $scheduleTime = trim((string) ($_POST['schedule_time'] ?? '02:00'));
             $scheduleWeekday = (int) ($_POST['schedule_weekday'] ?? 1);
             $scheduleDay = (int) ($_POST['schedule_day'] ?? 1);
@@ -1001,6 +989,9 @@ try {
             $remotePort = (int) ($_POST['remote_port'] ?? 22);
             $remoteUsername = trim((string) ($_POST['remote_username'] ?? ''));
             $remotePath = rtrim(trim((string) ($_POST['remote_path'] ?? '')), '/');
+            if ($remotePath === '') {
+                $remotePath = (string) (backup_default_settings()['remote_path'] ?? '');
+            }
             $authMode = (string) ($_POST['remote_auth_mode'] ?? 'password');
             $keyPath = trim((string) ($_POST['remote_key_path'] ?? ''));
             if ($remoteEnabled) {
@@ -1066,6 +1057,27 @@ try {
                 'message' => backup_remote_connection_test($settings),
             ]);
 
+        case 'backup_import':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
+            }
+            require_once __DIR__ . '/includes/backups.php';
+            try {
+                $imported = backup_import_uploaded_archive($_FILES['backup_file'] ?? []);
+            } catch (Throwable $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            json_out([
+                'ok' => true,
+                'duplicate' => (bool) $imported['duplicate'],
+                'backup_id' => (string) $imported['backup_id'],
+                'filename' => (string) $imported['filename'],
+                'checksum' => (string) $imported['checksum'],
+                'message' => $imported['duplicate']
+                    ? 'Bu backup checksum ile zaten kayıtlı; yeniden kopyalanmadı.'
+                    : 'Backup doğrulandı ve listeye kaydedildi. Restore otomatik başlatılmadı.',
+            ]);
+
         case 'backup_create':
         case 'backup_restore':
         case 'backup_delete':
@@ -1081,17 +1093,64 @@ try {
                 default => 'remote_upload',
             };
             $backupId = trim((string) ($_POST['backup_id'] ?? ''));
+            $archiveValidation = null;
             if ($jobAction !== 'backup') {
                 $archive = callcenter_rows(
-                    'SELECT backup_id FROM system_backup_archives WHERE backup_id=:id',
+                    'SELECT backup_id,local_path,remote_path,sha256_checksum '
+                    . 'FROM system_backup_archives WHERE backup_id=:id',
                     ['id' => $backupId]
                 )[0] ?? null;
                 if (!$archive) {
                     json_out(['ok' => false, 'error' => 'Backup bulunamadı'], 404);
                 }
+                if ($jobAction === 'restore') {
+                    $localPath = (string) ($archive['local_path'] ?? '');
+                    $remotePath = (string) ($archive['remote_path'] ?? '');
+                    $checksum = (string) ($archive['sha256_checksum'] ?? '');
+                    if (preg_match('/^[a-f0-9]{64}$/D', $checksum) !== 1) {
+                        json_out(['ok' => false, 'error' => 'Backup checksum kaydı geçersiz'], 422);
+                    }
+                    if ($localPath === '' || !str_starts_with($localPath, '/var/backups/astera/')
+                        || preg_match('#(?:^|/)\.\.(?:/|$)#', $localPath) === 1
+                        || preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]*\.tar\.gz$/D', basename($localPath)) !== 1
+                        || str_contains($localPath, "\0")) {
+                        json_out(['ok' => false, 'error' => 'Backup yolu güvenli değil'], 422);
+                    }
+                    if (!is_file($localPath) && $remotePath === '') {
+                        json_out(['ok' => false, 'error' => 'Backup dosyası hiçbir depoda bulunamadı'], 422);
+                    }
+                    if (is_file($localPath)) {
+                        try {
+                            $archiveValidation = backup_validate_existing_archive($archive);
+                        } catch (RuntimeException $exception) {
+                            json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+                        }
+                    }
+                }
             }
             if ($jobAction === 'restore' && (string) ($_POST['confirmation'] ?? '') !== 'RESTORE') {
                 json_out(['ok' => false, 'error' => 'Restore işlemi için RESTORE onayı gerekli'], 422);
+            }
+            $restoreMode = (string) ($_POST['restore_mode'] ?? 'migration');
+            $restoreRecordings = backup_bool($_POST['include_recordings'] ?? '');
+            if ($jobAction === 'restore' && !in_array($restoreMode, ['migration', 'exact', 'full'], true)) {
+                json_out(['ok' => false, 'error' => 'Restore modu geçersiz'], 422);
+            }
+            if ($jobAction === 'restore' && $restoreMode === 'exact'
+                && (string) ($_POST['exact_confirmation'] ?? '') !== 'EXACT RESTORE') {
+                json_out(['ok' => false, 'error' => 'Birebir restore için EXACT RESTORE ek onayı gerekli'], 422);
+            }
+            if ($jobAction === 'restore' && $restoreMode === 'exact'
+                && !backup_bool($_POST['host_exclusions_confirmed'] ?? '')) {
+                json_out(['ok' => false, 'error' => 'Host-specific istisnalar için açık onay gerekli'], 422);
+            }
+            if ($jobAction === 'restore' && $restoreMode === 'full'
+                && (string) ($_POST['full_confirmation'] ?? '') !== 'FULL RESTORE') {
+                json_out(['ok' => false, 'error' => 'Tam sistem restore için FULL RESTORE ek onayı gerekli'], 422);
+            }
+            if ($jobAction === 'restore' && $restoreMode === 'full'
+                && !backup_bool($_POST['full_system_confirmed'] ?? '')) {
+                json_out(['ok' => false, 'error' => 'Full Restore host ve uygulama riski için ikinci onay gerekli'], 422);
             }
             $activeJob = callcenter_rows(
                 "SELECT job_id FROM system_backup_jobs WHERE status IN ('queued','running') LIMIT 1"
@@ -1099,13 +1158,30 @@ try {
             if ($activeJob) {
                 json_out(['ok' => false, 'error' => 'Devam eden başka bir backup/restore işi var'], 409);
             }
+            if ($jobAction === 'restore' && backup_bool($_POST['validation_only'] ?? '')) {
+                if (!is_array($archiveValidation)) {
+                    json_out([
+                        'ok' => false,
+                        'error' => 'Uzak backup dry-run için önce yerel depoya indirilmelidir.',
+                    ], 422);
+                }
+                json_out([
+                    'ok' => true,
+                    'validated' => true,
+                    'manifest_version' => (int) ($archiveValidation['manifest_version'] ?? 0),
+                    'message' => 'Backup Exact Restore için güvenli doğrulamadan geçti; iş oluşturulmadı.',
+                ]);
+            }
             $job = callcenter_rows(
-                'INSERT INTO system_backup_jobs (action,backup_id,requested_by) '
-                . 'VALUES (:action,:backup,:actor) RETURNING job_id',
+                'INSERT INTO system_backup_jobs '
+                . '(action,backup_id,requested_by,restore_mode,include_recordings) '
+                . 'VALUES (:action,:backup,:actor,:restore_mode,:include_recordings) RETURNING job_id',
                 [
                     'action' => $jobAction,
                     'backup' => $jobAction === 'backup' ? null : $backupId,
                     'actor' => substr((string) ($_SESSION['user'] ?? 'admin'), 0, 120),
+                    'restore_mode' => $jobAction === 'restore' ? $restoreMode : 'migration',
+                    'include_recordings' => $jobAction === 'restore' && $restoreRecordings,
                 ]
             )[0] ?? [];
             json_out(['ok' => true, 'job_id' => (int) ($job['job_id'] ?? 0)]);
@@ -1129,6 +1205,7 @@ try {
                 json_out(['ok' => false, 'error' => 'Firma yok']);
             }
             $_SESSION['dept'] = $id;
+            remember_dept_selection($id);
             json_out(['ok' => true]);
 
         case 'url_trigger_save':
@@ -1555,6 +1632,7 @@ try {
                 if (strtolower((string) ($exportRow['technology'] ?? 'pjsip')) !== 'pjsip') {
                     $exportRow['password'] = '';
                 }
+                $exportRow['outbound_enabled'] = extension_effective_outbound_enabled($exportRow);
                 $exportRow['pickup_groups'] = extension_pickup_groups($exportRow['pickup_groups'] ?? [1]);
             }
             unset($exportRow);
@@ -1883,6 +1961,8 @@ try {
                 (string) ($row['exten'] ?? ''),
                 ''
             ));
+            $_POST['dept'] = (string) ($row['dept'] ?? '');
+            $_POST['exten'] = (string) ($row['exten'] ?? '');
             json_out(array_merge(['ok' => true], apply_to_pbx()));
 
         case 'extension_bulk_delete':
@@ -2158,13 +2238,8 @@ try {
             $delimiter = substr_count($firstLine, ';') >= substr_count($firstLine, ',') ? ';' : ',';
             rewind($handle);
             $headers = fgetcsv($handle, 0, $delimiter, '"', '\\');
-            $normalizeHeader = static function (string $value): string {
-                $value = trim($value, "\xEF\xBB\xBF \t\n\r\0\x0B");
-                $value = strtr(mb_strtolower($value, 'UTF-8'), [
-                    'ş' => 's', 'ı' => 'i', 'ğ' => 'g', 'ü' => 'u', 'ö' => 'o', 'ç' => 'c',
-                ]);
-                return trim((string) preg_replace('/[^a-z0-9]+/', '_', $value), '_');
-            };
+            $normalizeHeader = static fn(string $value): string =>
+                extension_import_normalize_label($value);
             $headerAliases = [
                 'dahili' => 'exten', 'exten' => 'exten',
                 'ad' => 'name', 'isim' => 'name', 'name' => 'name',
@@ -2181,6 +2256,9 @@ try {
                 'custom_dial' => 'custom_dial',
                 'dis_arama' => 'outbound_enabled', 'outbound' => 'outbound_enabled',
                 'outbound_enabled' => 'outbound_enabled',
+                'dis_arama_yetkisi' => 'outbound_enabled',
+                'giden_arama_kurallari' => 'outbound_route_rules',
+                'outbound_routes' => 'outbound_route_rules',
                 'telefon' => 'phone_mode', 'telefon_turu' => 'phone_mode', 'phone_mode' => 'phone_mode',
                 'kayit' => 'record', 'record' => 'record',
                 'kodekler' => 'codecs', 'codecs' => 'codecs',
@@ -2226,6 +2304,16 @@ try {
             $rows = store_read('extensions');
             $inboundRows = store_read('inbound');
             $didRowsChanged = false;
+            $tenantOutboundRoutes = [];
+            foreach (store_read('outbound') as $route) {
+                if ((string) ($route['dept'] ?? '') !== $dept) {
+                    continue;
+                }
+                $routeId = ast_sanitize_id((string) ($route['id'] ?? ''));
+                if ($routeId !== '') {
+                    $tenantOutboundRoutes[$routeId] = (string) ($route['name'] ?? $routeId);
+                }
+            }
             $rowIndexes = [];
             $existingIds = [];
             $sipOwners = [];
@@ -2241,7 +2329,7 @@ try {
                 }
             }
             $booleanValue = static fn(string $value): bool => in_array(
-                mb_strtolower(trim($value), 'UTF-8'),
+                mb_strtolower(trim(extension_import_utf8($value)), 'UTF-8'),
                 ['1', 'true', 'yes', 'evet', 'acik', 'açık', 'var'],
                 true
             );
@@ -2266,6 +2354,8 @@ try {
             $errors = [];
             $conflicts = [];
             $conflictIds = [];
+            $conflictPositions = [];
+            $changedExisting = 0;
             while (($values = fgetcsv($handle, 0, $delimiter, '"', '\\')) !== false) {
                 $lineNumber++;
                 if ($lineNumber > 1001) {
@@ -2275,10 +2365,12 @@ try {
                 if (count($values) === 1 && trim((string) ($values[0] ?? '')) === '') {
                     continue;
                 }
-                $valueOf = static fn(string $field): string =>
-                    isset($columns[$field]) ? trim((string) ($values[$columns[$field]] ?? '')) : '';
+                $valueOf = static fn(string $field): string => isset($columns[$field])
+                    ? trim(extension_import_utf8((string) ($values[$columns[$field]] ?? '')))
+                    : '';
                 $exten = preg_replace('/\D/', '', $valueOf('exten')) ?? '';
-                $technology = $technologyValue($valueOf('technology'));
+                $technologyInput = $valueOf('technology');
+                $technology = $technologyValue($technologyInput);
                 $password = $valueOf('password');
                 if (strlen($exten) < 2 || strlen($exten) > 8) {
                     $errors[] = "{$lineNumber}. satır: dahili 2-8 haneli olmalıdır";
@@ -2290,12 +2382,17 @@ try {
                 }
                 $id = ext_id($dept, $exten);
                 $existingPosition = $rowIndexes[$id] ?? null;
+                if ($existingPosition !== null && $technologyInput === '') {
+                    $technology = strtolower((string) ($rows[$existingPosition]['technology'] ?? 'pjsip'));
+                }
                 $isStoredExtension = isset($existingIds[$id]);
                 if ($isStoredExtension && !isset($conflictIds[$id])) {
+                    $conflictPositions[$id] = count($conflicts);
                     $conflicts[] = [
                         'exten' => $exten,
                         'current_name' => (string) ($rows[$existingPosition]['name'] ?? ''),
                         'import_name' => $valueOf('name'),
+                        'changed' => false,
                     ];
                     $conflictIds[$id] = true;
                 }
@@ -2426,10 +2523,22 @@ try {
                         $row['name'] = $valueOf('name');
                         $row['callerid'] = $valueOf('name');
                     }
-                    $updated++;
                 }
-                if (isset($columns['outbound_enabled'])) {
-                    $row['outbound_enabled'] = $booleanValue($valueOf('outbound_enabled'));
+                if (isset($columns['outbound_enabled']) || isset($columns['outbound_route_rules'])) {
+                    try {
+                        $row = extension_import_apply_outbound_selection(
+                            $row,
+                            extension_import_outbound_selection(
+                                $valueOf('outbound_enabled'),
+                                $valueOf('outbound_route_rules'),
+                                $tenantOutboundRoutes
+                            )
+                        );
+                    } catch (InvalidArgumentException $exception) {
+                        $errors[] = "{$lineNumber}. satır: dış arama alanında "
+                            . $exception->getMessage();
+                        continue;
+                    }
                 }
                 if (isset($columns['record'])) {
                     $row['record'] = $booleanValue($valueOf('record'));
@@ -2533,6 +2642,14 @@ try {
                     $rowIndexes[$id] = count($rows);
                     $rows[] = $row;
                 } else {
+                    $rowChanged = $row !== $rows[$existingPosition];
+                    if ($rowChanged) {
+                        $updated++;
+                        $changedExisting++;
+                    }
+                    if (isset($conflictPositions[$id])) {
+                        $conflicts[$conflictPositions[$id]]['changed'] = $rowChanged;
+                    }
                     $rows[$existingPosition] = $row;
                 }
             }
@@ -2549,6 +2666,8 @@ try {
                     'preview' => true,
                     'conflicts' => $conflicts,
                     'created' => $created,
+                    'changed_existing' => $changedExisting,
+                    'recognized_fields' => array_keys($columns),
                 ]);
             }
             assert_extension_capacity($dept, $created);
@@ -2851,7 +2970,7 @@ try {
                 'updated_at' => date(DATE_ATOM),
                 'updated_by' => store_actor(),
             ], 'id');
-            json_out(array_merge(['ok' => true], apply_to_pbx()));
+            json_out(array_merge(['ok' => true], apply_pri_configs_to_pbx()));
 
         case 'pri_span_delete':
             $id = ast_sanitize_id((string) ($_POST['id'] ?? ''));
@@ -2869,7 +2988,7 @@ try {
                 }
             }
             store_delete('pri_spans', 'id', $id);
-            json_out(array_merge(['ok' => true], apply_to_pbx()));
+            json_out(array_merge(['ok' => true], apply_pri_configs_to_pbx()));
 
         case 'trunk_save':
             $dept = require_dept_id();
@@ -2941,6 +3060,7 @@ try {
                 'type' => $trunkType,
                 'inbound_mode' => $inboundMode,
                 'enabled' => $old ? ($old['enabled'] ?? true) : true,
+                'report_visible' => !empty($_POST['report_visible']),
                 'host' => $host,
                 'port' => (int) ($_POST['port'] ?? 5060) ?: 5060,
                 'username' => trim((string) ($_POST['username'] ?? '')),
@@ -3201,6 +3321,75 @@ try {
             }
             store_delete('inbound', 'id', $id);
             json_out(array_merge(['ok' => true], apply_to_pbx()));
+
+        case 'queue_missed_followup_save':
+            if (!can_page('queue_missed_calls')) {
+                json_out(['ok' => false, 'error' => 'Bu raporu düzenleme yetkiniz yok'], 403);
+            }
+            $dept = require_dept_id();
+            $queueLogId = max(0, (int) ($_POST['queue_log_id'] ?? 0));
+            $status = trim((string) ($_POST['status'] ?? 'pending'));
+            $note = trim((string) ($_POST['note'] ?? ''));
+            $contactDirection = trim((string) ($_POST['contact_direction'] ?? 'unknown'));
+            $callbackAtInput = trim((string) ($_POST['callback_at'] ?? ''));
+            if ($queueLogId <= 0) {
+                json_out(['ok' => false, 'error' => 'Kaçan çağrı kaydı geçersiz'], 422);
+            }
+            if (!in_array($status, ['pending', 'called', 'reached', 'unreachable'], true)) {
+                json_out(['ok' => false, 'error' => 'Takip durumu geçersiz'], 422);
+            }
+            if (!in_array($contactDirection, ['outbound', 'inbound', 'unknown'], true)) {
+                json_out(['ok' => false, 'error' => 'Arama yönü geçersiz'], 422);
+            }
+            if (mb_strlen($note, 'UTF-8') > 2000) {
+                json_out(['ok' => false, 'error' => 'Açıklama en fazla 2000 karakter olabilir'], 422);
+            }
+            $callbackAt = null;
+            if ($callbackAtInput !== '') {
+                try {
+                    $callbackAt = (new DateTimeImmutable($callbackAtInput))->format(DATE_ATOM);
+                } catch (Throwable) {
+                    json_out(['ok' => false, 'error' => 'Geri arama tarihi geçersiz'], 422);
+                }
+            }
+            $allowedQueueIds = [];
+            foreach (scoped('queues') as $queue) {
+                if ((string) ($queue['dept'] ?? '') === $dept) {
+                    $allowedQueueIds[(string) ($queue['id'] ?? '')] = true;
+                }
+            }
+            $queueLogRows = callcenter_rows(
+                "SELECT id,queuename FROM queue_log WHERE id=:id "
+                . "AND event IN ('ABANDON','EXITWITHTIMEOUT') LIMIT 1",
+                ['id' => $queueLogId]
+            );
+            $queueLog = $queueLogRows[0] ?? null;
+            if (!is_array($queueLog) || !isset($allowedQueueIds[(string) ($queueLog['queuename'] ?? '')])) {
+                json_out(['ok' => false, 'error' => 'Kaçan çağrı kaydı bu firmaya ait değil'], 404);
+            }
+            $pdo = callcenter_pdo();
+            if (!$pdo instanceof PDO) {
+                json_out(['ok' => false, 'error' => 'Veritabanı bağlantısı kurulamadı'], 503);
+            }
+            $statement = $pdo->prepare(
+                'INSERT INTO callcenter_queue_missed_followups '
+                . '(dept_id,queue_log_id,status,note,contact_direction,callback_at,created_by,updated_by) '
+                . 'VALUES (:dept,:queue_log_id,:status,:note,:contact_direction,:callback_at,:actor,:actor) '
+                . 'ON CONFLICT (dept_id,queue_log_id) DO UPDATE SET '
+                . 'status=EXCLUDED.status,note=EXCLUDED.note,contact_direction=EXCLUDED.contact_direction,'
+                . 'callback_at=EXCLUDED.callback_at,'
+                . 'updated_by=EXCLUDED.updated_by,updated_at=now()'
+            );
+            $statement->execute([
+                'dept' => $dept,
+                'queue_log_id' => $queueLogId,
+                'status' => $status,
+                'note' => $note,
+                'contact_direction' => $contactDirection,
+                'callback_at' => $callbackAt,
+                'actor' => store_actor(),
+            ]);
+            json_out(['ok' => true, 'message' => 'Takip durumu ve açıklama kaydedildi']);
 
         case 'queue_save':
             $dept = require_dept_id();
@@ -3788,6 +3977,7 @@ try {
                 'name' => trim((string) ($_POST['name'] ?? $exten)),
                 'language' => ast_sanitize_id((string) ($_POST['language'] ?? 'tr')) ?: 'tr',
                 'sound' => $sound,
+                'response_timeout' => max(1, min(60, (int) ($_POST['response_timeout'] ?? 6))),
                 'timeout_type' => $timeoutType,
                 'timeout_dest' => $timeoutDest,
                 'invalid_type' => $invalidType,
@@ -4662,11 +4852,15 @@ try {
             try {
                 $result = ntp_set_timezone($timezone, $applyPostgresql, $applyAsterisk);
             } catch (RuntimeException $exception) {
-                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+                json_out([
+                    'ok' => false,
+                    'error' => $exception->getMessage(),
+                    'redirect' => 'index.php?p=security',
+                ], 422);
             }
             $parts = ['Sistem saat dilimi güncellendi'];
             if (!empty($result['applied_postgresql'])) {
-                $parts[] = 'PostgreSQL eşitlendi';
+                $parts[] = 'Veritabanı eşitlendi';
             }
             if (!empty($result['applied_asterisk'])) {
                 $parts[] = 'Asterisk yeniden başlatıldı';
@@ -4830,21 +5024,87 @@ try {
             if ($existing && !empty($existing['rollback_unit']) && empty($existing['confirmed'])) {
                 json_out(['ok' => false, 'error' => 'Önce bekleyen ağ değişikliğini onaylayın veya geri alınmasını bekleyin'], 409);
             }
+            $trustedNetwork = '';
+            if ($setting['method'] === 'manual') {
+                $trustedNetwork = network_ipv4_network_cidr((string) $setting['ipv4_cidr']);
+                if ($trustedNetwork === '') {
+                    json_out(['ok' => false, 'error' => 'Yeni yerel subnet hesaplanamadı'], 422);
+                }
+                astera_fail2ban_allow_network($trustedNetwork);
+                security_firewall_add_management_network($trustedNetwork, store_actor());
+            }
             network_save_setting($setting);
-            json_out(['ok' => true, 'message' => 'Ethernet ayarı kaydedildi']);
+            json_out([
+                'ok' => true,
+                'message' => 'Ethernet ayarı kaydedildi',
+                'trusted_network' => $trustedNetwork,
+            ]);
 
         case 'network_setting_apply':
             $setting = network_posted_setting();
             $existing = network_setting((string) $setting['interface_name']);
-            if ($existing && !empty($existing['rollback_unit']) && empty($existing['confirmed'])) {
-                json_out(['ok' => false, 'error' => 'Bu arayüzde onay bekleyen bir ağ değişikliği var'], 409);
+            $savedKeys = ['method', 'ipv4_cidr', 'gateway', 'dns_servers', 'mtu'];
+            if (!$existing || array_filter(
+                $savedKeys,
+                static fn(string $key): bool =>
+                    (string) ($existing[$key] ?? '') !== (string) ($setting[$key] ?? '')
+            )) {
+                json_out([
+                    'ok' => false,
+                    'error' => 'IP değişiminden önce ayarı kaydedin; yönetim ve Fail2ban güven kayıtları hazırlanmalıdır',
+                ], 409);
             }
             $interface = (string) $setting['interface_name'];
             $uuid = trim((string) $setting['connection_uuid']);
+            $liveInterface = null;
+            foreach (network_inventory() as $inventoryRow) {
+                if ((string) ($inventoryRow['interface_name'] ?? '') === $interface) {
+                    $liveInterface = $inventoryRow;
+                    break;
+                }
+            }
+            if ($liveInterface && network_setting_matches_live($setting, $liveInterface)) {
+                if ($uuid === '' || $uuid === '--') {
+                    $uuid = trim((string) ($liveInterface['connection_uuid'] ?? ''));
+                }
+                $validation = pbx_ssh(
+                    'netplan generate && nmcli connection show uuid ' . escapeshellarg($uuid)
+                    . ' >/dev/null'
+                );
+                if (empty($validation['ok'])) {
+                    json_out([
+                        'ok' => false,
+                        'error' => 'Kalıcı NetworkManager/Netplan profili doğrulanamadı: '
+                            . (string) ($validation['output'] ?? ''),
+                    ], 422);
+                }
+                $setting['confirmed'] = true;
+                $setting['rollback_unit'] = '';
+                $setting['backup_connection'] = '';
+                $setting['applied_at'] = '';
+                network_save_setting($setting);
+                json_out([
+                    'ok' => true,
+                    'no_op' => true,
+                    'output' => 'Canlı ağ ve kalıcı NetworkManager/Netplan profili zaten bu değerlerde; bağlantı yeniden başlatılmadı.',
+                ]);
+            }
+            try {
+                security_firewall_assert_network_change(
+                    $existing,
+                    trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''))
+                );
+            } catch (RuntimeException $exception) {
+                json_out(['ok' => false, 'error' => $exception->getMessage()], 422);
+            }
+            if ($existing && !empty($existing['rollback_unit']) && empty($existing['confirmed'])) {
+                json_out(['ok' => false, 'error' => 'Bu arayüzde onay bekleyen bir ağ değişikliği var'], 409);
+            }
             $connectionName = '';
-            foreach (network_inventory() as $liveInterface) {
-                if ((string) ($liveInterface['interface_name'] ?? '') === $interface) {
-                    $connectionName = trim((string) ($liveInterface['connection_name'] ?? ''));
+            foreach (network_inventory() as $inventoryRow) {
+                if ((string) ($inventoryRow['interface_name'] ?? '') === $interface) {
+                    $liveInterface = $inventoryRow;
+                    $connectionName = trim((string) ($inventoryRow['connection_name'] ?? ''));
                     break;
                 }
             }
@@ -4872,8 +5132,10 @@ try {
             $applyUnit = 'astera-network-apply-' . $token;
             $applyPath = '/tmp/' . $applyUnit . '.sh';
             $rollbackPath = '/tmp/' . $rollbackUnit . '.sh';
+            $readyPath = '/run/' . $rollbackUnit . '.ready';
+            $configBackup = '/var/backups/astera-network/' . $token;
             $staticNetplan = '/etc/netplan/01-astera-static.yaml';
-            $staticNetplanBackup = '/var/backups/astera-network/' . $token . '-01-astera-static.yaml';
+            $staticNetplanBackup = $configBackup . '/01-astera-static.yaml';
             $rollbackScript = "#!/bin/bash\nset -e\n"
                 . 'if [ -f ' . escapeshellarg($staticNetplanBackup) . ' ]; then install -m 0600 '
                 . escapeshellarg($staticNetplanBackup) . ' ' . escapeshellarg($staticNetplan) . "; fi\n"
@@ -4890,6 +5152,7 @@ try {
                 ))
                 . ' | base64 -d | sudo -u postgres psql -v ON_ERROR_STOP=1 -d '
                 . escapeshellarg(PBX_DB_NAME) . " >/dev/null\n"
+                . 'rm -f ' . escapeshellarg($readyPath) . "\n"
                 . 'rm -f ' . escapeshellarg($rollbackPath) . "\n";
             $modify = 'nmcli connection modify uuid ' . escapeshellarg($uuid)
                 . " connection.autoconnect yes ipv4.routes '' 802-3-ethernet.mtu " . (int) $setting['mtu'];
@@ -4904,6 +5167,10 @@ try {
             }
             $applyScript = "#!/bin/bash\nset -e\n"
                 . 'trap ' . escapeshellarg('rm -f ' . $applyPath) . " EXIT\n"
+                . 'install -d -m 0700 ' . escapeshellarg($configBackup) . "\n"
+                . 'cp -a /etc/netplan ' . escapeshellarg($configBackup . '/netplan') . "\n"
+                . 'cp -a /etc/NetworkManager/system-connections '
+                . escapeshellarg($configBackup . '/system-connections') . "\n"
                 . 'nmcli connection clone uuid ' . escapeshellarg($uuid) . ' '
                 . escapeshellarg($backupName) . " >/dev/null\n"
                 . 'nmcli connection modify id ' . escapeshellarg($backupName)
@@ -4915,12 +5182,15 @@ try {
                 . 'if ! nmcli connection up uuid ' . escapeshellarg($uuid) . "; then\n"
                 . '  systemctl stop ' . escapeshellarg($rollbackUnit . '.timer') . " 2>/dev/null || true\n"
                 . '  /bin/bash ' . escapeshellarg($rollbackPath) . "\n"
-                . "  exit 1\nfi\n";
+                . "  exit 1\nfi\n"
+                . 'touch ' . escapeshellarg($readyPath) . "\n";
             $setting['rollback_unit'] = $rollbackUnit;
             $setting['backup_connection'] = $backupName;
             $setting['confirmed'] = false;
             $setting['applied_at'] = date(DATE_ATOM);
             network_save_setting($setting);
+            $confirmToken = bin2hex(random_bytes(24));
+            network_set_confirm_token($interface, $confirmToken, 180);
             $schedule = pbx_ssh(
                 'printf %s ' . escapeshellarg(base64_encode($rollbackScript))
                 . ' | base64 -d > ' . escapeshellarg($rollbackPath) . "\n"
@@ -4937,6 +5207,11 @@ try {
                 $setting['confirmed'] = true;
                 $setting['applied_at'] = '';
                 network_save_setting($setting);
+                pbx_odbc_sql(
+                    'UPDATE network_interface_settings SET confirm_token_hash=NULL,'
+                    . 'confirm_token_expires_at=NULL WHERE interface_name='
+                    . pbx_sql_literal($interface)
+                );
                 json_out([
                     'ok' => false,
                     'error' => 'Ağ değişikliği zamanlanamadı: ' . (string) ($schedule['output'] ?? ''),
@@ -4946,31 +5221,40 @@ try {
                 'ok' => true,
                 'output' => 'Ayar 5 saniye içinde uygulanacak. 3 dakika içinde yeni bağlantı üzerinden onaylayın.',
                 'rollback_unit' => $rollbackUnit,
+                'rollback_seconds' => 180,
+                'confirm_url' => 'https://' . explode('/', (string) $setting['ipv4_cidr'], 2)[0]
+                    . '/network_confirm.php?token=' . rawurlencode($confirmToken),
             ]);
 
-        case 'network_setting_confirm':
+        case 'network_setting_status':
             if (!is_super()) {
                 json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
             }
             $interface = network_interface_name((string) ($_POST['interface_name'] ?? ''));
             $setting = network_setting($interface);
             if (!$setting || empty($setting['rollback_unit']) || !empty($setting['confirmed'])) {
+                json_out(['ok' => true, 'pending' => false, 'ready' => false]);
+            }
+            json_out([
+                'ok' => true,
+                'pending' => true,
+                'ready' => network_pending_setting_is_ready($setting),
+            ]);
+
+        case 'network_setting_confirm':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
+            }
+            $confirmToken = trim((string) ($_POST['confirm_token'] ?? ''));
+            $interface = network_interface_name((string) ($_POST['interface_name'] ?? ''));
+            $setting = $confirmToken !== ''
+                ? network_setting_by_confirm_token($confirmToken)
+                : network_setting($interface);
+            if (!$setting || empty($setting['rollback_unit']) || !empty($setting['confirmed'])) {
                 json_out(['ok' => false, 'error' => 'Onay bekleyen ağ değişikliği yok'], 422);
             }
-            $unit = (string) $setting['rollback_unit'];
-            $backup = (string) $setting['backup_connection'];
-            $result = pbx_ssh(
-                'systemctl stop ' . escapeshellarg($unit . '.timer') . ' '
-                . escapeshellarg($unit . '.service') . " 2>/dev/null || true\n"
-                . 'systemctl reset-failed ' . escapeshellarg($unit . '.service') . " 2>/dev/null || true\n"
-                . 'nmcli connection delete id ' . escapeshellarg($backup) . " >/dev/null 2>&1 || true\n"
-                . 'rm -f ' . escapeshellarg('/tmp/' . $unit . '.sh')
-            );
-            $setting['confirmed'] = true;
-            $setting['rollback_unit'] = '';
-            $setting['backup_connection'] = '';
-            $setting['applied_at'] = '';
-            network_save_setting($setting);
+            $resultOutput = network_confirm_pending_setting($setting);
+            $interface = (string) $setting['interface_name'];
             $identityCidr = (string) ($setting['ipv4_cidr'] ?? '');
             if ($identityCidr === '') {
                 foreach (network_inventory() as $liveInterface) {
@@ -4983,26 +5267,88 @@ try {
             if ($identityCidr !== '') {
                 network_sync_pbx_identity($interface, $identityCidr);
             }
-            json_out(['ok' => true, 'output' => (string) ($result['output'] ?? '')]);
+            json_out(['ok' => true, 'output' => $resultOutput]);
 
-        case 'security_firewall_apply':
+        case 'security_firewall_save':
             if (!is_super()) {
                 json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
             }
             $management = security_networks($_POST['management_networks'] ?? '');
             $sipNetworks = security_networks($_POST['sip_networks'] ?? '');
+            $rtpNetworks = security_networks($_POST['rtp_networks'] ?? $sipNetworks);
             $currentIp = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
             if (filter_var($currentIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
                 $management[] = $currentIp . '/32';
-                $management = array_values(array_unique($management));
             }
-            if (!$management) {
-                json_out(['ok' => false, 'error' => 'En az bir yönetim IP/ağı gereklidir'], 422);
+            $management = security_firewall_normalize_networks($management);
+            security_firewall_save(
+                $management,
+                $sipNetworks,
+                $rtpNetworks,
+                !empty($_POST['public_web']),
+                store_actor()
+            );
+            $management = security_firewall_networks('management');
+            $sipNetworks = security_firewall_networks('sip');
+            $rtpNetworks = security_firewall_networks('rtp');
+            json_out([
+                'ok' => true,
+                'message' => 'Yönetim ve telefon operatör allowlist kuralları kaydedildi; UFW değiştirilmedi',
+                'management_networks' => $management,
+                'sip_networks' => $sipNetworks,
+                'rtp_networks' => $rtpNetworks,
+            ]);
+
+        case 'security_firewall_apply':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
             }
-            if (!$sipNetworks) {
-                json_out(['ok' => false, 'error' => 'En az bir SIP operatörü veya telefon ağı gereklidir'], 422);
+            $management = security_firewall_networks('management');
+            $sipNetworks = security_firewall_networks('sip');
+            $rtpNetworks = security_firewall_networks('rtp');
+            $policy = security_firewall_policy();
+            $publicWeb = !empty($policy['public_web']);
+            if (!$management || !$sipNetworks || !$rtpNetworks) {
+                json_out([
+                    'ok' => false,
+                    'error' => 'Önce Yönetim Erişimi, Telefon Operatör Erişimi ve RTP ağlarını kaydedin',
+                ], 422);
             }
-            $publicWeb = !empty($_POST['public_web']);
+            $trunkHosts = [];
+            foreach (store_read('trunks') as $trunk) {
+                if (array_key_exists('enabled', $trunk) && !$trunk['enabled']) {
+                    continue;
+                }
+                $sources = array_merge(
+                    [trim((string) ($trunk['host'] ?? ''))],
+                    (array) ($trunk['identify_matches'] ?? [])
+                );
+                foreach ($sources as $source) {
+                    $source = trim((string) $source);
+                    if ($source === '') {
+                        continue;
+                    }
+                    if (preg_match('/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/Di', $source) === 1) {
+                        $trunkHosts[] = strtolower($source);
+                    }
+                }
+            }
+            $sipNetworks = array_values(array_unique($sipNetworks));
+            $rtpNetworks = array_values(array_unique($rtpNetworks));
+            $trunkHosts = array_values(array_unique($trunkHosts));
+            $calls = pbx_ssh("asterisk -rx 'core show channels count'");
+            if (
+                empty($calls['ok'])
+                || preg_match('/^(\d+)\s+active channels/im', (string) ($calls['output'] ?? ''), $callMatch) !== 1
+            ) {
+                json_out(['ok' => false, 'error' => 'Aktif çağrı durumu doğrulanamadı; UFW uygulanmadı'], 422);
+            }
+            if ((int) $callMatch[1] > 0) {
+                json_out([
+                    'ok' => false,
+                    'error' => 'Aktif çağrı bulundu; güvenlik duvarı uygulaması çağrılar bitene kadar ertelendi',
+                ], 409);
+            }
             $earlyTrustArgs = [
                 '/usr/bin/python3',
                 __DIR__ . '/bin/configure_ufw_early_trust.py',
@@ -5015,9 +5361,69 @@ try {
                 $earlyTrustArgs[] = '--sip';
                 $earlyTrustArgs[] = $network;
             }
+            foreach ($rtpNetworks as $network) {
+                $earlyTrustArgs[] = '--rtp';
+                $earlyTrustArgs[] = $network;
+            }
             $earlyTrustCommand = implode(' ', array_map('escapeshellarg', $earlyTrustArgs));
+            $trunkFirewallArgs = [
+                '/usr/bin/python3',
+                __DIR__ . '/bin/trunk_firewall_root.py',
+                'configure',
+            ];
+            foreach (array_merge($sipNetworks, $trunkHosts) as $source) {
+                $trunkFirewallArgs[] = '--signalling';
+                $trunkFirewallArgs[] = $source;
+            }
+            foreach (array_merge($rtpNetworks, $trunkHosts) as $source) {
+                $trunkFirewallArgs[] = '--media';
+                $trunkFirewallArgs[] = $source;
+            }
+            $trunkFirewallCommand = implode(' ', array_map('escapeshellarg', $trunkFirewallArgs));
+            $rollbackUnit = 'astera-firewall-rollback-' . date('YmdHis');
+            $backupDir = '/var/backups/astera-firewall/' . $rollbackUnit;
+            $rollbackPath = '/tmp/' . $rollbackUnit . '.sh';
+            $rollbackScript = implode("\n", [
+                '#!/usr/bin/env bash',
+                'set -u',
+                'systemctl stop astera-trunk-firewall.timer 2>/dev/null || true',
+                'cp -a ' . escapeshellarg($backupDir . '/ufw/.') . ' /etc/ufw/',
+                'if [ -d ' . escapeshellarg($backupDir . '/fail2ban') . ' ]; then '
+                    . 'rm -rf /etc/fail2ban; cp -a '
+                    . escapeshellarg($backupDir . '/fail2ban') . ' /etc/fail2ban; '
+                    . 'fail2ban-client -t && systemctl restart fail2ban; fi',
+                'if [ -f ' . escapeshellarg($backupDir . '/geoip.conf') . ' ]; then '
+                    . 'cp -a ' . escapeshellarg($backupDir . '/geoip.conf') . ' /etc/astera/geoip.conf; fi',
+                'if [ -f ' . escapeshellarg($backupDir . '/trunk-firewall.json') . ' ]; then '
+                    . 'cp -a ' . escapeshellarg($backupDir . '/trunk-firewall.json')
+                    . ' /etc/astera/trunk-firewall.json; fi',
+                'ufw --force reload || ufw --force disable',
+                'if [ -x /usr/local/sbin/astera-geoip ]; then '
+                    . '/usr/local/sbin/astera-geoip firewall || true; fi',
+                'if [ -x /usr/local/sbin/astera-trunk-firewall ]; then '
+                    . '/usr/local/sbin/astera-trunk-firewall refresh || true; fi',
+                'systemctl start astera-trunk-firewall.timer 2>/dev/null || true',
+                '',
+            ]);
             $commands = [
                 'set -e',
+                'install -d -m 0700 ' . escapeshellarg($backupDir),
+                'cp -a /etc/ufw ' . escapeshellarg($backupDir . '/ufw'),
+                'cp -a /etc/fail2ban ' . escapeshellarg($backupDir . '/fail2ban'),
+                'if [ -f /etc/astera/geoip.conf ]; then cp -a /etc/astera/geoip.conf '
+                    . escapeshellarg($backupDir . '/geoip.conf') . '; fi',
+                'if [ -f /etc/astera/trunk-firewall.json ]; then cp -a '
+                    . '/etc/astera/trunk-firewall.json '
+                    . escapeshellarg($backupDir . '/trunk-firewall.json') . '; fi',
+                'iptables-save > ' . escapeshellarg($backupDir . '/iptables.rules'),
+                'ipset save > ' . escapeshellarg($backupDir . '/ipset.rules') . ' 2>/dev/null || true',
+                'printf %s ' . escapeshellarg(base64_encode($rollbackScript))
+                    . ' | base64 -d > ' . escapeshellarg($rollbackPath),
+                'chmod 0700 ' . escapeshellarg($rollbackPath),
+                'systemd-run --quiet --unit=' . escapeshellarg($rollbackUnit)
+                    . ' --on-active=5m /bin/bash ' . escapeshellarg($rollbackPath),
+                '/usr/local/sbin/astera-fail2ban sync-management '
+                    . escapeshellarg(implode(' ', $management)),
                 $earlyTrustCommand,
                 'ufw --force reset',
                 'ufw default deny incoming',
@@ -5026,17 +5432,17 @@ try {
                 'ufw allow in on lo',
                 'ufw allow 80/tcp comment astera-http-certbot',
             ];
-            $commands[] = <<<'SH'
-{ printf '%s\n' 22 45555; sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; } | sort -un | while IFS= read -r ssh_port; do case "$ssh_port" in ''|*[!0-9]*) continue ;; esac; ufw allow "$ssh_port/tcp" comment astera-ssh; done
-SH;
-            $commands[] = <<<'SH'
-ip -o -4 route show proto kernel scope link | awk '$1 ~ /^10\./ || $1 ~ /^192\.168\./ || $1 ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ {print $1}' | sort -u | while IFS= read -r network; do ufw allow from "$network" comment astera-local-network; done
-SH;
             if ($publicWeb) {
                 $commands[] = 'ufw allow 443/tcp comment astera-https';
             }
             foreach ($management as $network) {
                 $source = escapeshellarg($network);
+                $commands[] = "{ printf '%s\\n' 22 45555 45556; "
+                    . "sshd -T 2>/dev/null | awk '\$1 == \"port\" {print \$2}'; } "
+                    . " | sort -un | while IFS= read -r ssh_port; do "
+                    . "case \"\$ssh_port\" in ''|*[!0-9]*) continue ;; esac; "
+                    . "ufw allow from {$source} to any port \"\$ssh_port\" proto tcp "
+                    . "comment astera-management-ssh; done";
                 $commands[] = "ufw allow from {$source} to any port 5432 proto tcp comment astera-management-db";
                 $commands[] = "ufw allow from {$source} to any port 10000 proto tcp comment astera-management-webmin";
                 if (!$publicWeb) {
@@ -5054,38 +5460,25 @@ SH;
                 $commands[] = "ufw allow from {$source} to any port 8088 proto tcp comment astera-webrtc-ws";
                 $commands[] = "ufw allow from {$source} to any port 8089 proto tcp comment astera-webrtc-wss";
             }
-            if ($publicWeb) {
-                // Public WebRTC clients use dynamic source IP addresses. SIP signalling stays
-                // behind HTTPS/WSS, but their encrypted media must reach Asterisk directly.
-                $commands[] = 'ufw allow 10000:20000/udp comment astera-webrtc-rtp';
-            } else {
-                foreach ($sipNetworks as $network) {
-                    $source = escapeshellarg($network);
-                    $commands[] = "ufw allow from {$source} to any port 10000:20000 proto udp comment astera-rtp";
-                }
+            foreach ($rtpNetworks as $network) {
+                $source = escapeshellarg($network);
+                $commands[] = "ufw allow from {$source} to any port 10000:20000 proto udp comment astera-rtp";
             }
-            $rollbackUnit = 'astera-firewall-rollback-' . date('YmdHis');
+            $commands[] = 'ufw --dry-run --force enable >/dev/null';
+            $commands[] = 'iptables-restore --test </etc/ufw/user.rules';
+            $commands[] = 'if [ -s /etc/ufw/user6.rules ]; then '
+                . 'ip6tables-restore --test </etc/ufw/user6.rules; fi';
             $commands[] = 'ufw --force enable';
             $commands[] = 'if [ -x /usr/local/sbin/astera-geoip ]; then '
                 . '/usr/local/sbin/astera-geoip firewall; fi';
+            $commands[] = $trunkFirewallCommand;
             $commands[] = 'if systemctl list-unit-files astera-network-routes.service --no-legend 2>/dev/null'
                 . " | grep -q '^astera-network-routes\\.service'; then "
                 . 'systemctl reload astera-network-routes.service; fi';
-            $commands[] = 'systemd-run --quiet --unit=' . escapeshellarg($rollbackUnit)
-                . ' --on-active=5m /usr/sbin/ufw --force disable';
             $commands[] = 'ufw status numbered';
             $res = pbx_ssh(implode("\n", $commands));
             if (!empty($res['ok'])) {
-                store_upsert('security_settings', [
-                    'id' => 'firewall',
-                    'management_networks' => $management,
-                    'sip_networks' => $sipNetworks,
-                    'public_web' => $publicWeb,
-                    'rollback_unit' => $rollbackUnit,
-                    'confirmed' => false,
-                    'applied_at' => date(DATE_ATOM),
-                    'applied_by' => store_actor(),
-                ], 'id');
+                security_firewall_mark_applied($rollbackUnit, store_actor());
             }
             json_out([
                 'ok' => !empty($res['ok']),
@@ -5093,6 +5486,39 @@ SH;
                 'rollback_unit' => $rollbackUnit,
                 'error' => !empty($res['ok']) ? null : 'Güvenlik duvarı uygulanamadı',
             ], !empty($res['ok']) ? 200 : 422);
+
+        case 'security_firewall_disable':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
+            }
+            $policy = security_firewall_policy();
+            $rollbackUnit = ast_sanitize_id((string) ($policy['rollback_unit'] ?? ''));
+            $commands = ['set -e'];
+            if ($rollbackUnit !== '') {
+                $commands[] = 'systemctl stop '
+                    . escapeshellarg($rollbackUnit . '.timer') . ' '
+                    . escapeshellarg($rollbackUnit . '.service')
+                    . ' 2>/dev/null || true';
+                $commands[] = 'systemctl reset-failed '
+                    . escapeshellarg($rollbackUnit . '.service')
+                    . ' 2>/dev/null || true';
+            }
+            $commands[] = 'ufw --force disable';
+            $commands[] = 'ufw status';
+            $res = pbx_ssh(implode("\n", $commands));
+            if (empty($res['ok'])) {
+                json_out([
+                    'ok' => false,
+                    'error' => 'UFW devre dışı bırakılamadı',
+                    'output' => (string) ($res['output'] ?? ''),
+                ], 422);
+            }
+            security_firewall_mark_disabled(store_actor());
+            json_out([
+                'ok' => true,
+                'enabled' => false,
+                'output' => (string) ($res['output'] ?? ''),
+            ]);
 
         case 'security_geoip_apply':
             if (!is_super()) {
@@ -5110,8 +5536,8 @@ SH;
             }
             $settings = find_by('security_settings', 'id', 'firewall') ?? ['id' => 'firewall'];
             $trustedNetworks = array_values(array_unique(array_merge(
-                (array) ($settings['management_networks'] ?? []),
-                (array) ($settings['sip_networks'] ?? [])
+                security_firewall_networks('management'),
+                security_firewall_networks('sip')
             )));
             $currentIp = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
             if (filter_var($currentIp, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
@@ -5190,12 +5616,37 @@ SH;
                 'status' => geoip_remote_status(),
             ], !empty($update['ok']) ? 200 : 422);
 
+        case 'security_firewall_test':
+            if (!is_super()) {
+                json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
+            }
+            $policy = security_firewall_policy();
+            if (ast_sanitize_id((string) ($policy['rollback_unit'] ?? '')) === '') {
+                json_out(['ok' => false, 'error' => 'Bağlantı testi bekleyen UFW uygulaması yok'], 422);
+            }
+            $test = pbx_ssh(
+                "set -e\n"
+                . "ufw status | grep -Eq '^Status: active$|^Durum: etkin$'\n"
+                . "systemctl is-active --quiet ssh nginx asterisk fail2ban\n"
+                . "fail2ban-client status sshd >/dev/null\n"
+                . "asterisk -rx 'core show channels count'\n"
+                . "printf '%s\\n' 'HTTPS isteği ulaştı; SSH, nginx, Asterisk, UFW ve Fail2ban sağlıklı.'"
+            );
+            if (empty($test['ok'])) {
+                json_out([
+                    'ok' => false,
+                    'error' => 'Bağlantı veya servis testi başarısız; onay verilmedi',
+                    'output' => (string) ($test['output'] ?? ''),
+                ], 422);
+            }
+            json_out(['ok' => true, 'output' => (string) ($test['output'] ?? '')]);
+
         case 'security_firewall_confirm':
             if (!is_super()) {
                 json_out(['ok' => false, 'error' => 'Sadece sistem yöneticisi'], 403);
             }
-            $settings = find_by('security_settings', 'id', 'firewall');
-            $unit = ast_sanitize_id((string) ($settings['rollback_unit'] ?? ''));
+            $policy = security_firewall_policy();
+            $unit = ast_sanitize_id((string) ($policy['rollback_unit'] ?? ''));
             if ($unit === '') {
                 json_out(['ok' => false, 'error' => 'Onay bekleyen güvenlik duvarı işlemi yok'], 422);
             }
@@ -5205,9 +5656,14 @@ SH;
                 . 'systemctl reset-failed ' . escapeshellarg($unit . '.service') . " 2>/dev/null || true\n"
                 . 'ufw status numbered'
             );
-            $settings['confirmed'] = true;
-            $settings['confirmed_at'] = date(DATE_ATOM);
-            store_upsert('security_settings', $settings, 'id');
+            if (empty($res['ok'])) {
+                json_out([
+                    'ok' => false,
+                    'error' => 'Rollback zamanlayıcısı iptal edilemedi',
+                    'output' => (string) ($res['output'] ?? ''),
+                ], 422);
+            }
+            security_firewall_mark_confirmed(store_actor());
             json_out(['ok' => true, 'output' => (string) ($res['output'] ?? '')]);
 
         case 'apply':

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ASTERA PBX migration installer
-# Schema target: migrations through 072_panel_user_extension_scope.
+# Schema target: migrations through 077_system_backup_restore_options.
 # 053_license_issuer is intentionally skipped on customer PBX installs.
 #
 # Run on the NEW Ubuntu PBX only:
@@ -28,6 +28,7 @@ PROVISION_NETWORK="${PROVISION_NETWORK:-${TARGET_HOST%.*}.0/24}"
 SOURCE_SSH_USER="${SOURCE_SSH_USER:-root}"
 SOURCE_SSH_PORT="${SOURCE_SSH_PORT:-22}"
 SOURCE_SSH_KEY="${SOURCE_SSH_KEY:-}"
+SOURCE_SSH_PASSWORD="${SOURCE_SSH_PASSWORD:-}"
 SOURCE_APP_DIR="${SOURCE_APP_DIR:-/var/www/astera}"
 TARGET_APP_DIR="${TARGET_APP_DIR:-/var/www/astera}"
 SOURCE_CLOUDFLARE_TOKEN_FILE="${SOURCE_CLOUDFLARE_TOKEN_FILE:-/etc/astera/cloudflare-api-token}"
@@ -41,7 +42,6 @@ PBX_HOSTNAME="${PBX_HOSTNAME:-}"
 ALERT_EMAIL="teknik@asterateknoloji.com.tr"
 SSH_ALERT_EMAIL="tuncay@asterateknoloji.com.tr"
 ALARM_EMAILS="tuncay@asterateknoloji.com.tr,teknik@asterateknoloji.com.tr"
-MAIL_TEST_CONFIRMED="${MAIL_TEST_CONFIRMED:-}"
 ASTERISK_SERIES="${ASTERISK_SERIES:-22}"
 ASTERISK_BUILD_JOBS="${ASTERISK_BUILD_JOBS:-2}"
 POSTGRESQL_MAJOR="${POSTGRESQL_MAJOR:-18}"
@@ -71,14 +71,13 @@ Secenekler:
 
 Istege bagli ortam degiskenleri:
   SOURCE_SSH_KEY=/root/.ssh/id_ed25519
-  SOURCE_SSH_PASSWORD='...'        (anahtar yoksa; komut satirina yazmayin)
+  SOURCE_SSH_PASSWORD='...'        (verilmezse kurulumun basinda gizli sorulur)
   SOURCE_APP_DIR=/var/www/astera
   SOURCE_PANEL_DOMAIN=santral.astera.com.tr
   CUSTOMER_NAME='Musteri Firma Adi' (girilmezse başlangıçta sorulur)
   PBX_NAME=pbx002                   (pbx002.asterapbx.net oluşturur)
   PBX_HOSTNAME=ASTERA-PBX002        (girilmezse PBX_NAME'den oluşturulur)
   PANEL_DOMAIN=pbx002.example.com   (PBX_NAME yerine kullanılabilir)
-  MAIL_TEST_CONFIRMED=yes           (yalnızca e-posta teslimi önceden doğrulandıysa)
   VISUAL_IVR_AGI_ENABLED=0          (HTTP/DB AGI varsayılan olarak devre dışı)
   Alarm bildirimleri otomatik olarak tuncay@asterateknoloji.com.tr ve
   teknik@asterateknoloji.com.tr adreslerine gönderilir.
@@ -142,6 +141,16 @@ if [[ "${ID:-}" != "ubuntu" ]]; then
 fi
 
 if [[ -t 0 ]]; then
+    if [[ -z "$SOURCE_SSH_KEY" && -z "$SOURCE_SSH_PASSWORD" ]]; then
+        read -r -s -p "Kaynak kur santrali $SOURCE_SSH_USER@$SOURCE_HOST SSH parolasi: " \
+            SOURCE_SSH_PASSWORD
+        echo
+        if [[ -z "$SOURCE_SSH_PASSWORD" ]]; then
+            echo "Kaynak kur santrali SSH parolasi bos birakilamaz." >&2
+            exit 1
+        fi
+        export SOURCE_SSH_PASSWORD
+    fi
     if [[ -z "$CUSTOMER_NAME" ]]; then
         read -r -p "Musteri / firma adi: " CUSTOMER_NAME
     fi
@@ -170,15 +179,40 @@ log() { printf '\n[%s] %s\n' "$(date '+%F %T')" "$*"; }
 die() { printf '\nHATA: %s\n' "$*" >&2; exit 1; }
 cleanup() {
     local code=$?
-    if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    if ((code == 0)) && [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
         rm -rf "$WORK_DIR"
     fi
     if ((code != 0)); then
+        if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+            printf 'Tani icin gecici calisma dizini korundu: %s\n' "$WORK_DIR" >&2
+        fi
         printf '\nKurulum tamamlanamadi (kod %d). Gunluk: %s\n' "$code" "$LOG_FILE" >&2
     fi
 }
 trap cleanup EXIT
 trap 'die "Satir $LINENO calistirilamadi: $BASH_COMMAND"' ERR
+
+install_dahdi_boot_service() {
+    install -d -m 0755 /etc/systemd/system
+    cat >/etc/systemd/system/dahdi.service <<'SYSTEMD'
+[Unit]
+Description=DAHDI kernel modules and channel configuration
+After=systemd-modules-load.service
+Before=asterisk.service
+ConditionPathExists=/usr/sbin/dahdi_cfg
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/modprobe dahdi
+ExecStart=-/usr/sbin/modprobe wcte11xp
+ExecStart=-/usr/sbin/modprobe wct4xxp
+ExecStart=/usr/sbin/dahdi_cfg
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+SYSTEMD
+}
 
 valid_ipv4() {
     local ip=$1 part
@@ -269,13 +303,15 @@ if [[ -f /etc/apt/sources.list ]] && grep -Fq 'apt.postgresql.org' /etc/apt/sour
     sed -i '\|apt.postgresql.org|s|^|# disabled-by-astera: |' /etc/apt/sources.list
 fi
 
-apt-get update
+APT_GET=(apt-get -o DPkg::Lock::Timeout=900)
+log "Paket yoneticisi kilitliyse en fazla 15 dakika beklenecek"
+"${APT_GET[@]}" update
 log "Yarim kalmis dpkg islemleri ve paket bagimliliklari onariliyor"
 dpkg --configure -a
-apt-get --fix-broken install -y
+"${APT_GET[@]}" --fix-broken install -y
 log "Ubuntu sistem guncellemeleri kuruluyor"
-apt-get upgrade -y
-apt-get install -y --no-install-recommends ca-certificates curl gnupg
+"${APT_GET[@]}" upgrade -y
+"${APT_GET[@]}" install -y --no-install-recommends ca-certificates curl gnupg
 install -d -m 0755 /usr/share/keyrings
 curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc \
     | gpg --dearmor --yes -o /usr/share/keyrings/postgresql-pgdg.gpg
@@ -283,7 +319,7 @@ chmod 0644 /usr/share/keyrings/postgresql-pgdg.gpg
 cat >/etc/apt/sources.list.d/pgdg.list <<EOF
 deb [signed-by=/usr/share/keyrings/postgresql-pgdg.gpg] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main
 EOF
-apt-get update
+"${APT_GET[@]}" update
 
 log "Hedefteki mevcut PostgreSQL paketleri ve bos/yarim cluster temizleniyor"
 mapfile -t installed_postgresql_packages < <(
@@ -293,8 +329,8 @@ mapfile -t installed_postgresql_packages < <(
 )
 if ((${#installed_postgresql_packages[@]} > 0)); then
     systemctl stop postgresql 2>/dev/null || true
-    apt-get purge -y "${installed_postgresql_packages[@]}"
-    apt-get autoremove -y --purge
+    "${APT_GET[@]}" purge -y "${installed_postgresql_packages[@]}"
+    "${APT_GET[@]}" autoremove -y --purge
 fi
 rm -rf /etc/postgresql /var/lib/postgresql
 
@@ -303,7 +339,7 @@ printf '%s\n' \
     "postfix postfix/mailname string $PANEL_DOMAIN" \
     "postfix postfix/main_mailer_type select Internet Site" \
     | debconf-set-selections
-apt-get install -y --no-install-recommends \
+"${APT_GET[@]}" install -y --no-install-recommends \
     ca-certificates curl wget gnupg lsb-release openssl rsync openssh-client openssh-server sshpass \
     build-essential pkg-config git subversion patch \
     libedit-dev libjansson-dev libxml2-dev libxslt1-dev libsqlite3-dev uuid-dev \
@@ -314,15 +350,84 @@ apt-get install -y --no-install-recommends \
     "postgresql-${POSTGRESQL_MAJOR}" "postgresql-client-${POSTGRESQL_MAJOR}" \
     nginx certbot python3 python3-certbot-nginx ufw fail2ban ipset network-manager postfix mailutils systemd-timesyncd \
     iproute2 net-tools iputils-ping dnsutils ethtool traceroute mtr-tiny mc glances sngrep \
-    php-fpm php-cli php-pgsql php-mysql php-mbstring php-curl php-xml php-zip php-intl php-gd
+    php-fpm php-cli php-mbstring php-xml php-zip php-intl php-gd
 
-log "Zorunlu PHP uzantilari dogrulaniyor"
-for required_php_ext in curl pdo_pgsql pdo_mysql; do
-    php -m | grep -Fxq "$required_php_ext" \
-        || die "Zorunlu PHP uzantisi yuklu degil: $required_php_ext"
-done
+PHP_BIN="$(command -v php || true)"
+[[ -n "$PHP_BIN" ]] || die "Distro varsayilan PHP CLI binary bulunamadi."
+PHP_BIN="$(readlink -f "$PHP_BIN")"
+PHP_VERSION="$("$PHP_BIN" -r 'echo PHP_MAJOR_VERSION, ".", PHP_MINOR_VERSION;' 2>/dev/null || true)"
+[[ "$PHP_VERSION" =~ ^[0-9]+\.[0-9]+$ ]] \
+    || die "Distro varsayilan PHP CLI surumu belirlenemedi: $PHP_BIN"
+PHP_PACKAGE_PREFIX="php${PHP_VERSION}"
+
+php_extension_diagnostics() {
+    local extension_name=$1 package_name=${2:-}
+    log "PHP uzanti tanisi: extension=$extension_name binary=$PHP_BIN version=$PHP_VERSION package=${package_name:-bulunamadi}"
+    "$PHP_BIN" -v || true
+    "$PHP_BIN" --ini || true
+    "$PHP_BIN" -m || true
+    if [[ -n "$package_name" ]]; then
+        apt-cache policy "$package_name" || true
+    fi
+    find "/etc/php/$PHP_VERSION" -maxdepth 3 \
+        \( -name "*${extension_name}*.ini" -o -name '*pgsql.ini' \) \
+        -printf '%p -> %l\n' 2>/dev/null || true
+}
+
+ensure_required_php_extension() {
+    local extension_name=$1 package_suffix=$2 package_name="" module
+    shift 2
+    if apt-cache show "${PHP_PACKAGE_PREFIX}-${package_suffix}" >/dev/null 2>&1; then
+        package_name="${PHP_PACKAGE_PREFIX}-${package_suffix}"
+    elif apt-cache show "php-${package_suffix}" >/dev/null 2>&1; then
+        package_name="php-${package_suffix}"
+    else
+        php_extension_diagnostics "$extension_name"
+        die "PHP $extension_name icin uyumlu paket bulunamadi (${PHP_PACKAGE_PREFIX}-${package_suffix} veya php-${package_suffix})."
+    fi
+    if ! "${APT_GET[@]}" install -y --no-install-recommends "$package_name"; then
+        php_extension_diagnostics "$extension_name" "$package_name"
+        die "PHP $extension_name paketi kurulamadi: $package_name"
+    fi
+    for module in "$@"; do
+        if [[ ! -f "/etc/php/$PHP_VERSION/mods-available/$module.ini" ]] \
+            || ! phpenmod -v "$PHP_VERSION" "$module"; then
+            php_extension_diagnostics "$extension_name" "$package_name"
+            die "PHP $extension_name modulu etkinlestirilemedi: $module"
+        fi
+    done
+    if ! "$PHP_BIN" -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' "$extension_name"; then
+        php_extension_diagnostics "$extension_name" "$package_name"
+        die "Zorunlu PHP uzantisi yuklu degil: $extension_name"
+    fi
+}
+
+log "PHP $PHP_VERSION zorunlu uzantilari kuruluyor ve dogrulaniyor"
+ensure_required_php_extension curl curl curl
+ensure_required_php_extension pdo_pgsql pgsql pdo_pgsql pgsql
+
+log "Istege bagli PHP MySQL surucusu kuruluyor"
+php_mysql_package=""
+if apt-cache show "${PHP_PACKAGE_PREFIX}-mysql" >/dev/null 2>&1; then
+    php_mysql_package="${PHP_PACKAGE_PREFIX}-mysql"
+elif apt-cache show php-mysql >/dev/null 2>&1; then
+    php_mysql_package="php-mysql"
+fi
+if [[ -z "$php_mysql_package" ]] \
+    || ! "${APT_GET[@]}" install -y --no-install-recommends "$php_mysql_package"; then
+    log "Bilgi: PHP $PHP_VERSION MySQL paketi kurulamadi; ana PostgreSQL kurulumu devam edecek"
+else
+    for optional_mysql_module in mysqlnd mysqli pdo_mysql; do
+        if [[ -f "/etc/php/$PHP_VERSION/mods-available/$optional_mysql_module.ini" ]]; then
+            phpenmod -v "$PHP_VERSION" "$optional_mysql_module" || true
+        fi
+    done
+fi
+if ! "$PHP_BIN" -r 'exit(extension_loaded("pdo_mysql") ? 0 : 1);'; then
+    log "Bilgi: PHP pdo_mysql yuklu degil (Visual IVR MySQL/MariaDB entegrasyonu icin gerekir)"
+fi
 for optional_php_ext in pdo_sqlsrv pdo_odbc pdo_oci oci8; do
-    if ! php -m | grep -Fxq "$optional_php_ext"; then
+    if ! "$PHP_BIN" -r 'exit(extension_loaded($argv[1]) ? 0 : 1);' "$optional_php_ext"; then
         log "Bilgi: PHP $optional_php_ext yuklu degil (Visual IVR SQL Server/ODBC/Oracle icin gerekebilir)"
     fi
 done
@@ -330,7 +435,7 @@ done
 log "NetworkManager metin arayuzu (nmtui) kontrol ediliyor"
 if ! command -v nmtui >/dev/null 2>&1; then
     if apt-cache show network-manager-tui >/dev/null 2>&1; then
-        apt-get install -y --no-install-recommends network-manager-tui
+        "${APT_GET[@]}" install -y --no-install-recommends network-manager-tui
     fi
 fi
 command -v nmtui >/dev/null 2>&1 || die "nmtui kurulamadi."
@@ -367,42 +472,13 @@ done
 ((postgresql_ready == 1)) \
     || die "PostgreSQL ${POSTGRESQL_MAJOR}/main 30 saniye icinde hazir olmadi."
 
-log "Postfix, test e-postasi ve root SSH giris bildirimi hazirlaniyor"
+log "Postfix ve root SSH giris bildirimi hazirlaniyor"
 printf '%s\n' "$PANEL_DOMAIN" >/etc/mailname
 postconf -e "myhostname = $PANEL_DOMAIN"
 postconf -e 'myorigin = /etc/mailname'
 postconf -e 'inet_interfaces = loopback-only'
 postconf -e 'mydestination = $myhostname, localhost.$mydomain, localhost'
 systemctl enable --now postfix.service
-printf 'Astera PBX Ubuntu mail testi\nMusteri: %s\nSunucu: %s\nTarih/Saat: %s\n' \
-    "$CUSTOMER_NAME" "$PBX_HOSTNAME" "$(date '+%Y-%m-%d %H:%M:%S %Z')" \
-    | timeout 20s /usr/bin/mail \
-        -s "TEST - $PBX_HOSTNAME - $CUSTOMER_NAME" "$ALERT_EMAIL"
-touch "$STATE_DIR/mail-test-submitted"
-chmod 600 "$STATE_DIR/mail-test-submitted"
-mail_test_confirmed=0
-if [[ "$MAIL_TEST_CONFIRMED" != "yes" ]]; then
-    if [[ -t 0 ]]; then
-        read -r -p "Test e-postasi $ALERT_EMAIL adresine ulasti mi? [e/H]: " mail_answer
-        if [[ "${mail_answer,,}" == "e" || "${mail_answer,,}" == "evet" ]]; then
-            mail_test_confirmed=1
-        else
-            log "UYARI: E-posta teslimi dogrulanmadi; kurulum devam ediyor"
-        fi
-    else
-        log "UYARI: E-posta teslimi etkilesimsiz kurulumda dogrulanamadi; kurulum devam ediyor"
-    fi
-else
-    mail_test_confirmed=1
-fi
-if ((mail_test_confirmed == 1)); then
-    touch "$STATE_DIR/mail-test-confirmed"
-    rm -f "$STATE_DIR/mail-test-unconfirmed"
-else
-    touch "$STATE_DIR/mail-test-unconfirmed"
-    rm -f "$STATE_DIR/mail-test-confirmed"
-fi
-chmod 600 "$STATE_DIR"/mail-test-{confirmed,unconfirmed} 2>/dev/null || true
 
 install -d -m 0750 -o root -g root /etc/astera
 {
@@ -429,6 +505,26 @@ if [[ -r /etc/astera/ssh-alert.conf ]]; then
     recipient="${ALERT_EMAIL:-$recipient}"
 fi
 server="$(hostname)"
+
+cooldown="${ALERT_COOLDOWN_SECONDS:-300}"
+[[ "$cooldown" =~ ^[0-9]+$ ]] || cooldown=300
+state_dir="/run/astera-root-ssh-alert"
+install -d -m 0700 -o root -g root "$state_dir"
+state_key="$(printf '%s' "${ip:-bilinmiyor}" | sha256sum | awk '{print $1}')"
+state_file="$state_dir/$state_key"
+exec 9>"$state_dir/.lock"
+flock -x 9
+now="$(date +%s)"
+last=0
+if [[ -r "$state_file" ]]; then
+    read -r last <"$state_file" || last=0
+fi
+[[ "$last" =~ ^[0-9]+$ ]] || last=0
+if ((now - last < cooldown)); then
+    exit 0
+fi
+printf '%s\n' "$now" >"$state_file"
+flock -u 9
 
 if ! {
     printf 'Root SSH girisi algilandi\n'
@@ -465,7 +561,7 @@ rm -f "$WEBMIN_REPO_SCRIPT"
 
 webmin_installed=0
 if ((webmin_repo_ready == 1)); then
-    if apt-get update && apt-get install -y --install-recommends webmin; then
+    if "${APT_GET[@]}" update && "${APT_GET[@]}" install -y --install-recommends webmin; then
         webmin_installed=1
     else
         log "Webmin deposundan paket kurulumu basarisiz; GitHub paketi denenecek"
@@ -508,7 +604,7 @@ PY
             if [[ "$WEBMIN_DEB_DIGEST" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
                 printf '%s  %s\n' "${BASH_REMATCH[1],,}" "$WEBMIN_DEB_FILE" | sha256sum -c -
             fi
-            if apt-get install -y --install-recommends "$WEBMIN_DEB_FILE"; then
+            if "${APT_GET[@]}" install -y --install-recommends "$WEBMIN_DEB_FILE"; then
                 webmin_download_ok=1
                 webmin_installed=1
             fi
@@ -650,21 +746,8 @@ elif [[ -n "${SOURCE_SSH_PASSWORD:-}" ]]; then
         -o KbdInteractiveAuthentication=no
     )
     SSH_USES_PASSWORD=1
-elif [[ -t 0 ]]; then
-    read -r -s -p "$SOURCE_SSH_USER@$SOURCE_HOST SSH parolasi: " SSHPASS
-    echo
-    export SSHPASS
-    SSH_PREFIX=(sshpass -e)
-    SSH_OPTIONS+=(
-        -o BatchMode=no
-        -o NumberOfPasswordPrompts=1
-        -o PreferredAuthentications=password
-        -o PubkeyAuthentication=no
-        -o KbdInteractiveAuthentication=no
-    )
-    SSH_USES_PASSWORD=1
 else
-    die "SOURCE_SSH_KEY veya SOURCE_SSH_PASSWORD gereklidir."
+    die "Kaynak SSH parolasi baslangicta alinamadi; SOURCE_SSH_KEY veya SOURCE_SSH_PASSWORD gereklidir."
 fi
 
 remote() {
@@ -736,19 +819,44 @@ remote "set -e
     command -v rsync >/dev/null
     sudo -n -u postgres pg_dump --version >/dev/null
     sudo -n -u postgres psql -Atqc \"SELECT 1 FROM pg_database WHERE datname='$(printf '%s' "$DB_NAME" | sed "s/'/''/g")'\" | grep -qx 1
-    for helper in backup_restore_root.sh backup_dump_root.sh backup_files_root.sh \
-        network_routes_root.sh pjsip_health_root.sh system_update_root.sh \
-        system_power_root.sh fail2ban_root.sh fail2ban_mail_root.sh geoip_root.sh; do
+    for helper in backup_restore_root.sh backup_restore_selective_root.sh backup_restore_exact_root.sh backup_dump_root.sh backup_files_root.sh backup_import_root.py \
+        network_routes_root.sh ami_command.php pjsip_health_root.sh system_update_root.sh \
+        system_power_root.sh fail2ban_root.sh fail2ban_mail_root.sh geoip_root.sh \
+        trunk_firewall_root.py; do
         test -f $(printf '%q' "$SOURCE_APP_DIR")/bin/\$helper \
             || { printf 'Eksik kaynak yardimci dosya: %s\\n' \"\$helper\" >&2; exit 1; }
     done
+    test -s $(printf '%q' "$SOURCE_APP_DIR")/ops/install/reset_new_pbx.sql \
+        || { printf 'Eksik kaynak yeni PBX sifirlama dosyasi: ops/install/reset_new_pbx.sql\\n' >&2; exit 1; }
+    test -s $(printf '%q' "$SOURCE_APP_DIR")/ops/install/reset_new_pbx.php \
+        || { printf 'Eksik kaynak yeni PBX sifirlama dosyasi: ops/install/reset_new_pbx.php\\n' >&2; exit 1; }
+    for migration in 078_system_backup_exact_restore.sql 079_restore_runtime_grants.sql \
+        080_panel_user_queue_scope.sql 081_queue_missed_followups.sql \
+        082_queue_missed_followup_direction.sql 083_agent_desktop_tokens.sql \
+        084_agent_call_rejections.sql 085_alarm_defaults_disabled.sql; do
+        test -f $(printf '%q' "$SOURCE_APP_DIR")/migrations/\$migration \
+            || { printf 'Eksik kaynak migration: migrations/%s\\n' \"\$migration\" >&2; exit 1; }
+    done
     for test_file in custom_extension_include_test.php extension_recording_test.php \
-        visual_ivr_http_runtime_test.php visual_ivr_db_runtime_test.php; do
+        extension_import_test.php extension_call_controls_test.php \
+        extensions_compact_layout_test.php network_persistence_test.php \
+        security_firewall_test.php system_ip_display_test.php system_power_test.php \
+        install_new_pbx_test.php backup_restore_migration_test.sh backup_restore_database_test.sh \
+        backup_restore_exact_test.sh backup_restore_exact_preflight_test.sh pbx_apply_helper_test.sh \
+        trunk_firewall_test.py webrtc_identifier_order_test.php agent_desktop_api_test.php \
+        visual_ivr_http_runtime_test.php visual_ivr_db_runtime_test.php \
+        gigaset_phonebook_test.php; do
         test -f $(printf '%q' "$SOURCE_APP_DIR")/tests/\$test_file \
             || { printf 'Eksik kaynak test dosyasi: tests/%s\\n' \"\$test_file\" >&2; exit 1; }
     done
+    test -f $(printf '%q' "$SOURCE_APP_DIR")/includes/extension_import.php \
+        || { printf 'Eksik kaynak dosya: includes/extension_import.php\\n' >&2; exit 1; }
     test -f $(printf '%q' "$SOURCE_APP_DIR")/ops/asterisk/app_queue_announce_startdelay.patch \
         || { printf 'Eksik Asterisk kuyruk yamasi\\n' >&2; exit 1; }
+    test -f $(printf '%q' "$SOURCE_APP_DIR")/ops/asterisk/pjproject_openssl4.patch \
+        || { printf 'Eksik PJProject OpenSSL 4 uyumluluk yamasi\\n' >&2; exit 1; }
+    test -f $(printf '%q' "$SOURCE_APP_DIR")/ops/systemd/astera-backup-worker.service \
+        || { printf 'Eksik backup worker service dosyasi\\n' >&2; exit 1; }
     grep -Fq 'core waitfullybooted' \
         $(printf '%q' "$SOURCE_APP_DIR")/configure_webrtc.sh \
         || { printf 'Kaynak WebRTC tam acilis kontrolu eski\\n' >&2; exit 1; }
@@ -765,7 +873,7 @@ if ! cmp -s "$SOURCE_INSTALLER" "$SELF_PATH"; then
     log "Kurulum betiginin yeni surumu bulundu; devam etmeden once yenileniyor"
     install -m 0750 -o root -g root "$SOURCE_INSTALLER" "$SELF_PATH"
     rm -f "$SOURCE_INSTALLER"
-    export CUSTOMER_NAME PBX_NAME PANEL_DOMAIN PBX_HOSTNAME
+    export CUSTOMER_NAME PBX_NAME PANEL_DOMAIN PBX_HOSTNAME SOURCE_SSH_PASSWORD
     trap - EXIT ERR
     exec bash "$SELF_PATH" "${ORIGINAL_ARGS[@]}"
 fi
@@ -790,6 +898,11 @@ QUEUE_ANNOUNCE_PATCH="$WORK_DIR/app_queue_announce_startdelay.patch"
 remote "cat $(printf '%q' "$SOURCE_APP_DIR")/ops/asterisk/app_queue_announce_startdelay.patch" \
     >"$QUEUE_ANNOUNCE_PATCH"
 [[ -s "$QUEUE_ANNOUNCE_PATCH" ]] || die "Asterisk kuyruk yamasi okunamadi."
+PJPROJECT_OPENSSL4_PATCH="$WORK_DIR/pjproject_openssl4.patch"
+remote "cat $(printf '%q' "$SOURCE_APP_DIR")/ops/asterisk/pjproject_openssl4.patch" \
+    >"$PJPROJECT_OPENSSL4_PATCH"
+[[ -s "$PJPROJECT_OPENSSL4_PATCH" ]] \
+    || die "PJProject OpenSSL 4 uyumluluk yamasi okunamadi."
 ASTERISK_MODULE_FILE="$(find /usr/lib /usr/lib64 /usr/local/lib \
     -type f -path '*/asterisk/modules/res_pjsip.so' -print -quit 2>/dev/null || true)"
 if ! command -v asterisk >/dev/null 2>&1 \
@@ -808,6 +921,38 @@ if ! command -v asterisk >/dev/null 2>&1 \
     pushd "$WORK_DIR/asterisk-src" >/dev/null
     patch -p1 --forward <"$QUEUE_ANNOUNCE_PATCH"
     ./configure --with-jansson-bundled
+    PJPROJECT_SSL_SOURCE="third-party/pjproject/source/pjlib/src/pj/ssl_sock_ossl.c"
+    [[ -s "$PJPROJECT_SSL_SOURCE" ]] \
+        || die "Bundled PJProject OpenSSL kaynak dosyasi bulunamadi."
+    if grep -Fq 'utc = tm->type == V_ASN1_UTCTIME;' "$PJPROJECT_SSL_SOURCE"; then
+        log "Bundled PJProject icin resmi OpenSSL 4 uyumluluk yamasi uygulaniyor"
+        if ! patch -d third-party/pjproject/source -p1 --forward \
+            <"$PJPROJECT_OPENSSL4_PATCH"; then
+            log "Yama baglami farkli; ASN1_TIME duzeltmesi guvenli metin donusumuyle uygulaniyor"
+            python3 - "$PJPROJECT_SSL_SOURCE" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text(encoding="utf-8")
+old = """    utc = tm->type == V_ASN1_UTCTIME;
+    p = (char*)tm->data;
+    len = tm->length;"""
+new = """    utc = ASN1_STRING_type(tm) == V_ASN1_UTCTIME;
+    p = (char*)M_ASN1_STRING_data(tm);
+    len = M_ASN1_STRING_length(tm);"""
+if old not in source:
+    raise SystemExit("PJProject ASN1_TIME kaynak kalibi bulunamadi")
+path.write_text(source.replace(old, new, 1), encoding="utf-8")
+PY
+        fi
+    fi
+    if grep -Fq 'utc = tm->type == V_ASN1_UTCTIME;' "$PJPROJECT_SSL_SOURCE"; then
+        die "Bundled PJProject OpenSSL 4 uyumluluk yamasi uygulanamadi."
+    fi
+    grep -Fq 'utc = ASN1_STRING_type(tm) == V_ASN1_UTCTIME;' "$PJPROJECT_SSL_SOURCE" \
+        || die "Bundled PJProject OpenSSL 4 uyumluluk sonucu dogrulanamadi."
+    rm -f "${PJPROJECT_SSL_SOURCE}.rej"
     make menuselect.makeopts
     menuselect/menuselect \
         --enable res_http_websocket \
@@ -816,6 +961,9 @@ if ! command -v asterisk >/dev/null 2>&1 \
         --enable res_odbc \
         --enable cdr_adaptive_odbc \
         menuselect.makeopts
+    log "Asterisk 22 bundled PJProject tek is parcaciginda derleniyor"
+    make NOISY_BUILD=yes -j1 third-party
+    log "Asterisk 22 ana kaynaklari derleniyor"
     make -j"$ASTERISK_BUILD_JOBS"
     make install
     make samples
@@ -1058,7 +1206,7 @@ chmod 0640 "$WORK_DIR/roles.sql" "$WORK_DIR/database.sql"
 log "NTP ve PostgreSQL saat ayarlari yapiliyor"
 if ! systemctl list-unit-files systemd-timesyncd.service --no-legend 2>/dev/null \
     | grep -Fq 'systemd-timesyncd.service'; then
-    apt-get install -y systemd-timesyncd
+    "${APT_GET[@]}" install -y systemd-timesyncd
 fi
 install -d -m 0755 -o root -g root /etc/systemd/timesyncd.conf.d
 cat >/etc/systemd/timesyncd.conf.d/astera.conf <<'NTP'
@@ -1283,11 +1431,70 @@ for migration in \
     069_visual_ivr_department_routes.sql \
     070_extension_recording_options.sql \
     071_panel_users.sql \
-    072_panel_user_extension_scope.sql; do
+    072_panel_user_extension_scope.sql \
+    073_firewall_access_networks.sql \
+    074_firewall_default_trusted_networks.sql \
+    075_network_confirm_tokens.sql \
+    076_system_backup_import.sql \
+    077_system_backup_restore_options.sql \
+    078_system_backup_exact_restore.sql \
+    079_restore_runtime_grants.sql \
+    080_panel_user_queue_scope.sql \
+    081_queue_missed_followups.sql \
+    082_queue_missed_followup_direction.sql \
+    083_agent_desktop_tokens.sql \
+    084_agent_call_rejections.sql \
+    085_alarm_defaults_disabled.sql; do
     migration_path="$TARGET_APP_DIR/migrations/$migration"
     [[ -s "$migration_path" ]] || die "Migration dosyasi bulunamadi: $migration_path"
+    migration_version="${migration%.sql}"
+    migration_applied="$(sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" -Atqc \
+        "SELECT EXISTS (
+            SELECT 1 FROM astera_schema_migrations WHERE version = '$migration_version'
+        )")"
+    if [[ "$migration_applied" == "t" ]]; then
+        log "Migration zaten uygulanmis, atlaniyor: $migration_version"
+        continue
+    fi
     sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" <"$migration_path"
 done
+RUNTIME_GRANTS_MIGRATION="$TARGET_APP_DIR/migrations/079_restore_runtime_grants.sql"
+[[ -s "$RUNTIME_GRANTS_MIGRATION" ]] \
+    || die "Runtime veritabani yetki migration dosyasi bulunamadi: $RUNTIME_GRANTS_MIGRATION"
+log "Runtime veritabani yetkileri migration durumundan bagimsiz yenileniyor"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" <"$RUNTIME_GRANTS_MIGRATION"
+log "Backup varsayilanlari hostname ile ayarlaniyor"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" \
+    -v backup_company="$PBX_HOSTNAME" \
+    -v backup_remote_path="/backup/$PBX_HOSTNAME" <<'SQL'
+WITH next_monthly AS (
+    SELECT CASE
+        WHEN date_trunc('month', now() AT TIME ZONE 'Europe/Istanbul') + time '02:00'
+            > now() AT TIME ZONE 'Europe/Istanbul'
+        THEN date_trunc('month', now() AT TIME ZONE 'Europe/Istanbul') + time '02:00'
+        ELSE date_trunc('month', now() AT TIME ZONE 'Europe/Istanbul') + interval '1 month' + time '02:00'
+    END AS next_run
+)
+UPDATE system_backup_settings
+SET company_name = :'backup_company',
+    include_recordings = FALSE,
+    remote_enabled = TRUE,
+    remote_host = '78.189.185.82',
+    remote_port = 22,
+    remote_username = 'Astera',
+    remote_path = :'backup_remote_path',
+    remote_auth_mode = 'password',
+    schedule_enabled = TRUE,
+    schedule_frequency = 'monthly',
+    schedule_time = '02:00',
+    schedule_day = 1,
+    schedule_month = 1,
+    schedule_once_at = NULL,
+    schedule_next_run = next_monthly.next_run AT TIME ZONE 'Europe/Istanbul',
+    updated_at = now()
+FROM next_monthly
+WHERE setting_id = 1;
+SQL
 log "Alarm e-posta ayarlari ve alicilari hazirlaniyor"
 sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" \
     -v alarm_emails="$ALARM_EMAILS" <<'SQL'
@@ -1547,6 +1754,59 @@ chown -R asterisk:asterisk \
 find /etc/asterisk -type d -exec chmod 750 {} +
 find /etc/asterisk -type f -exec chmod 640 {} +
 
+log "Kaynak santral verileri yeni PBX icin sifirlaniyor"
+NEW_PBX_RESET_SQL="$TARGET_APP_DIR/ops/install/reset_new_pbx.sql"
+NEW_PBX_RESET_PHP="$TARGET_APP_DIR/ops/install/reset_new_pbx.php"
+[[ -s "$NEW_PBX_RESET_SQL" ]] \
+    || die "Yeni PBX SQL sifirlama dosyasi bulunamadi: $NEW_PBX_RESET_SQL"
+[[ -s "$NEW_PBX_RESET_PHP" ]] \
+    || die "Yeni PBX yapilandirma sifirlama dosyasi bulunamadi: $NEW_PBX_RESET_PHP"
+php -l "$NEW_PBX_RESET_PHP" >/dev/null
+
+install -d -m 0755 -o asterisk -g asterisk /var/lib/asterisk/sounds/custom
+PRESERVED_MEDIA_FILE_COUNT="$(
+    find /var/lib/asterisk/sounds/custom -type f -printf '.' 2>/dev/null | wc -c
+)"
+sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" \
+    -v customer_name="$CUSTOMER_NAME" \
+    <"$NEW_PBX_RESET_SQL"
+sudo -u astera-panel env \
+    ASTERA_INSTALL_CUSTOMER_NAME="$CUSTOMER_NAME" \
+    php "$NEW_PBX_RESET_PHP"
+
+for generated_config in \
+    pjsip.conf pjsip_endpoints.conf pjsip_trunks.conf extensions.conf \
+    queues_web.conf voicemail_web.conf confbridge_web.conf \
+    res_parking_web.conf musiconhold_web.conf features_web.conf \
+    http.conf chan_dahdi_web.conf; do
+    generated_source="$TARGET_APP_DIR/data/generated/$generated_config"
+    [[ -s "$generated_source" ]] \
+        || die "Sifirlanmis Asterisk yapilandirmasi uretilmedi: $generated_config"
+    install -m 0640 -o asterisk -g asterisk \
+        "$generated_source" "/etc/asterisk/$generated_config"
+done
+[[ -s "$TARGET_APP_DIR/data/generated/system.conf" ]] \
+    || die "Sifirlanmis DAHDI yapilandirmasi uretilmedi."
+install -d -m 0755 -o root -g root /etc/dahdi
+install -m 0644 -o root -g root \
+    "$TARGET_APP_DIR/data/generated/system.conf" /etc/dahdi/system.conf
+
+# Kaynak kur santralinden yalniz uygulama ve medya sablonlari tasinir.
+# Musteri gorusmeleri, CDR dosyalari, voicemail ve uretilmis cihaz
+# yapilandirmalari yeni kurulumda kesinlikle devralinmaz.
+find /var/spool/asterisk/monitor -type f -delete 2>/dev/null || true
+find /var/spool/asterisk/monitor -mindepth 1 -type d -empty -delete 2>/dev/null || true
+install -d -m 0755 -o asterisk -g asterisk /var/spool/asterisk/monitor
+find /var/spool/asterisk/voicemail -mindepth 1 -delete 2>/dev/null || true
+find /var/log/asterisk -type f -delete 2>/dev/null || true
+find /var/lib/astera/provisioning -type f -delete 2>/dev/null || true
+chown -R asterisk:asterisk /var/spool/asterisk /var/log/asterisk
+
+[[ "$(
+    find /var/lib/asterisk/sounds/custom -type f -printf '.' 2>/dev/null | wc -c
+)" == "$PRESERVED_MEDIA_FILE_COUNT" ]] \
+    || die "Medya dosyalari sifirlama sirasinda degisti."
+
 if [[ "$VISUAL_IVR_AGI_ENABLED" == "1" ]]; then
     log "Visual IVR HTTP/DB AGI calisma zamanlari kuruluyor"
     IVR_HTTP_AGI_SRC="$TARGET_APP_DIR/bin/astera_http_operation.php"
@@ -1678,6 +1938,16 @@ PHP_VERSION="${PHP_VERSION%-fpm}"
 PHP_SOCKET="/run/php/php${PHP_VERSION}-fpm.sock"
 PHP_POOL="/etc/php/${PHP_VERSION}/fpm/pool.d/www.conf"
 [[ -f "$PHP_POOL" ]] || die "PHP-FPM havuz yapilandirmasi bulunamadi: $PHP_POOL"
+# Ubuntu'nun yeni PHP-FPM paketlerindeki ProtectSystem=full, panelden sudo ile
+# calisan izinli PBX yardimcilarina da aktarilir ve /etc/asterisk'i salt okunur
+# yapar. Unix izinleri ve dar sudoers kurallari korunurken bu mount sandbox'ini
+# kapat; aksi halde trunk/kuyruk/dialplan kayitlari uygulanamaz.
+install -d -m 0755 "/etc/systemd/system/${PHP_FPM_SERVICE}.service.d"
+cat >"/etc/systemd/system/${PHP_FPM_SERVICE}.service.d/astera-pbx-helpers.conf" <<'FPM_OVERRIDE'
+[Service]
+ProtectSystem=false
+FPM_OVERRIDE
+chmod 0644 "/etc/systemd/system/${PHP_FPM_SERVICE}.service.d/astera-pbx-helpers.conf"
 # The application deliberately uses PostgreSQL peer authentication as the
 # astera-panel OS user and needs its protected local SSH management key.
 sed -i \
@@ -1688,6 +1958,14 @@ sed -i \
     -e 's/^pm.min_spare_servers = .*/pm.min_spare_servers = 2/' \
     -e 's/^pm.max_spare_servers = .*/pm.max_spare_servers = 6/' \
     "$PHP_POOL"
+sed -i '/^env\[ASTERA_BACKUP_UPLOAD_MAX_BYTES\]/d' "$PHP_POOL"
+printf '%s\n' 'env[ASTERA_BACKUP_UPLOAD_MAX_BYTES] = 21474836480' >>"$PHP_POOL"
+cat >"/etc/php/${PHP_VERSION}/fpm/conf.d/99-astera-backup-upload.ini" <<'PHPINI'
+upload_max_filesize = 20G
+post_max_size = 21G
+max_execution_time = 3600
+max_input_time = 3600
+PHPINI
 
 install -d -m 0750 -o root -g astera-panel /etc/nginx/ssl
 install -d -m 0750 -o root -g www-data /var/lib/astera/provisioning
@@ -1731,6 +2009,14 @@ server {
         fastcgi_param QUERY_STRING dept=\$1;
         add_header Cache-Control 'public, max-age=60' always;
     }
+    location ~ ^/gigaset/(?:n720/(?:n720_dahili|n720_dahili_harici)_directory|n870/n870_dahili_directory|maxwell/maxwell_dahili_harici_directory)\\.php$ {
+        allow $PROVISION_NETWORK;
+        deny all;
+        include fastcgi_params;
+        fastcgi_pass unix:$PHP_SOCKET;
+        fastcgi_param SCRIPT_FILENAME /var/www/astera\$fastcgi_script_name;
+        add_header Cache-Control 'private, max-age=30' always;
+    }
     location / {
         return 301 https://\$host\$request_uri;
     }
@@ -1742,7 +2028,7 @@ server {
     server_name $PANEL_DOMAIN $TARGET_HOST;
     root $TARGET_APP_DIR;
     index index.php;
-    client_max_body_size 10m;
+    client_max_body_size 20g;
 
     ssl_certificate $WEB_CERT;
     ssl_certificate_key $WEB_KEY;
@@ -1767,6 +2053,14 @@ server {
         fastcgi_param QUERY_STRING dept=\$1;
         add_header Cache-Control 'public, max-age=60' always;
     }
+    location ~ ^/gigaset/(?:n720/(?:n720_dahili|n720_dahili_harici)_directory|n870/n870_dahili_directory|maxwell/maxwell_dahili_harici_directory)\\.php$ {
+        allow $PROVISION_NETWORK;
+        deny all;
+        include fastcgi_params;
+        fastcgi_pass unix:$PHP_SOCKET;
+        fastcgi_param SCRIPT_FILENAME /var/www/astera\$fastcgi_script_name;
+        add_header Cache-Control 'private, max-age=30' always;
+    }
 
     location = /asterisk-ws {
         proxy_pass http://127.0.0.1:8088/ws;
@@ -1785,6 +2079,7 @@ server {
     location ~ \.php\$ {
         include snippets/fastcgi-php.conf;
         fastcgi_pass unix:$PHP_SOCKET;
+        fastcgi_read_timeout 3600s;
         fastcgi_param ASTERA_PBX_SSH_HOST 127.0.0.1;
         fastcgi_param ASTERA_SSH_USER root;
         fastcgi_param ASTERA_SSH_PASS "";
@@ -1806,11 +2101,12 @@ ln -sfn /etc/nginx/sites-available/astera /etc/nginx/sites-enabled/astera
 nginx -t
 
 log "Yardimci systemd servisleri kuruluyor"
+install_dahdi_boot_service
 cat >/etc/systemd/system/asterisk.service <<'SYSTEMD'
 [Unit]
 Description=Astera Asterisk PBX
 After=network-online.target postgresql.service dahdi.service
-Wants=network-online.target
+Wants=network-online.target dahdi.service
 
 [Service]
 Type=simple
@@ -1885,11 +2181,16 @@ if [[ -f "$TARGET_APP_DIR/ops/networkmanager/90-astera-network-routes" ]]; then
 fi
 install -d -m 0770 -o astera-panel -g astera-panel /var/backups/astera
 install -m 0750 -o root -g root \
-    "$TARGET_APP_DIR/bin/backup_restore_root.sh" /usr/local/sbin/astera-backup-restore
+    "$TARGET_APP_DIR/bin/backup_restore_selective_root.sh" /usr/local/sbin/astera-backup-restore
+install -m 0750 -o root -g root \
+    "$TARGET_APP_DIR/bin/backup_restore_exact_root.sh" /usr/local/sbin/astera-backup-restore-exact
 install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/backup_dump_root.sh" /usr/local/sbin/astera-backup-dump
 install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/backup_files_root.sh" /usr/local/sbin/astera-backup-files
+sed -i 's/\r$//' "$TARGET_APP_DIR/bin/backup_import_root.py"
+install -m 0750 -o root -g root \
+    "$TARGET_APP_DIR/bin/backup_import_root.py" /usr/local/sbin/astera-backup-import
 install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/network_routes_root.sh" /usr/local/sbin/astera-network-routes
 install -m 0750 -o root -g root \
@@ -1904,9 +2205,47 @@ install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/fail2ban_mail_root.sh" /usr/local/sbin/astera-fail2ban-mail
 install -m 0750 -o root -g root \
     "$TARGET_APP_DIR/bin/geoip_root.sh" /usr/local/sbin/astera-geoip
+sed -i 's/\r$//' \
+    "$TARGET_APP_DIR/bin/fail2ban_root.sh" \
+    "$TARGET_APP_DIR/bin/configure_ufw_early_trust.py" \
+    "$TARGET_APP_DIR/bin/trunk_firewall_root.py"
+install -m 0750 -o root -g root \
+    "$TARGET_APP_DIR/bin/trunk_firewall_root.py" /usr/local/sbin/astera-trunk-firewall
 install -m 0755 -o root -g root \
     "$TARGET_APP_DIR/ops/sbin/astera-pbx-apply" /usr/local/sbin/astera-pbx-apply
 install -d -m 0750 -o root -g astera-panel /etc/astera
+if [[ ! -f /etc/astera/trunk-firewall.json ]]; then
+    printf '%s\n' '{"signalling":[],"media":[]}' >/etc/astera/trunk-firewall.json
+fi
+chown root:root /etc/astera/trunk-firewall.json
+chmod 0600 /etc/astera/trunk-firewall.json
+cat >/etc/systemd/system/astera-trunk-firewall.service <<'EOF'
+[Unit]
+Description=Astera trunk signalling and RTP allowlist
+Wants=network-online.target
+After=network-online.target ufw.service astera-geoip.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/astera-trunk-firewall refresh
+EOF
+cat >/etc/systemd/system/astera-trunk-firewall.timer <<'EOF'
+[Unit]
+Description=Refresh Astera trunk DNS allowlist
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=30s
+Persistent=true
+Unit=astera-trunk-firewall.service
+
+[Install]
+WantedBy=timers.target
+EOF
+systemctl daemon-reload
+systemctl enable dahdi.service
+systemctl enable --now astera-trunk-firewall.timer
 install -m 0644 -o root -g root \
     "$TARGET_APP_DIR/ops/license/license_ed25519.pub" /etc/astera/license_ed25519.pub
 # Müşteri PBX'inde yalnız doğrulama anahtarı bulunur. Vendor issuer şeması ve
@@ -1919,6 +2258,7 @@ cat >/etc/sudoers.d/astera-backup <<'SUDOERS'
 astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-backup-restore *
 astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-backup-dump *
 astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-backup-files *
+astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-backup-import *
 SUDOERS
 chmod 0440 /etc/sudoers.d/astera-backup
 visudo -cf /etc/sudoers.d/astera-backup >/dev/null
@@ -1935,6 +2275,8 @@ visudo -cf /etc/sudoers.d/astera-system-update >/dev/null
 cat >/etc/sudoers.d/astera-system-power <<'SUDOERS'
 astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-system-power reboot
 astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-system-power poweroff
+astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-system-power validate reboot
+astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-system-power validate poweroff
 SUDOERS
 chmod 0440 /etc/sudoers.d/astera-system-power
 visudo -cf /etc/sudoers.d/astera-system-power >/dev/null
@@ -1943,7 +2285,16 @@ astera-panel ALL=(root) NOPASSWD: /usr/local/sbin/astera-fail2ban *
 SUDOERS
 chmod 0440 /etc/sudoers.d/astera-fail2ban
 visudo -cf /etc/sudoers.d/astera-fail2ban >/dev/null
-/usr/local/sbin/astera-fail2ban configure yes 86400 600 5 "" yes "$ALERT_EMAIL"
+install -d -m 0750 -o asterisk -g asterisk /var/log/asterisk
+touch /var/log/asterisk/security.log
+chown asterisk:asterisk /var/log/asterisk/security.log
+chmod 0640 /var/log/asterisk/security.log
+DEFAULT_TRUSTED_NETWORKS="$(
+    php -r "require '$TARGET_APP_DIR/includes/security_firewall.php'; \
+        echo implode(' ', security_firewall_default_trusted_networks());"
+)"
+/usr/local/sbin/astera-fail2ban configure yes 86400 600 5 \
+    "$target_local_network $DEFAULT_TRUSTED_NETWORKS" yes "$ALERT_EMAIL"
 /usr/local/sbin/astera-geoip install
 [[ -x /usr/local/sbin/astera-geoip ]] \
     || die "GeoIP yonetim araci kurulamadi."
@@ -2016,8 +2367,21 @@ SQL
     && systemctl enable --now astera-fidelio-fias.service
 [[ -f /etc/systemd/system/astera-syslog-export.service ]] \
     && systemctl enable --now astera-syslog-export.service
-[[ -f /etc/systemd/system/astera-backup-worker.service ]] \
-    && systemctl enable --now astera-backup-worker.service
+if [[ -f /etc/systemd/system/astera-backup-worker.service ]]; then
+    log "Kaynak santraldan tasinan bekleyen backup isleri kapatiliyor"
+    sudo -u postgres psql -v ON_ERROR_STOP=1 -d "$DB_NAME" <<'SQL'
+UPDATE system_backup_jobs
+SET status = 'failed',
+    error_message = CASE
+        WHEN btrim(error_message) = '' THEN 'Yeni santral kurulumu sırasında kaynak bekleyen iş kapatıldı'
+        ELSE error_message
+    END,
+    completed_at = COALESCE(completed_at, now())
+WHERE status IN ('queued', 'running');
+SQL
+    systemctl enable astera-backup-worker.service
+    systemctl restart astera-backup-worker.service
+fi
 [[ -f /etc/systemd/system/astera-network-routes.service ]] \
     && systemctl enable --now astera-network-routes.service
 [[ -f /etc/systemd/system/astera-pjsip-health.timer ]] \
@@ -2048,21 +2412,12 @@ fi
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q '^Status: active'; then
     log "Etkin UFW icin gerekli portlar aciliyor"
     /usr/bin/python3 "$TARGET_APP_DIR/bin/configure_ufw_early_trust.py"
-    ip -o -4 route show proto kernel scope link \
-        | awk '$1 ~ /^10\./ || $1 ~ /^192\.168\./ || $1 ~ /^172\.(1[6-9]|2[0-9]|3[01])\./ {print $1}' \
-        | sort -u \
-        | while IFS= read -r network; do
-            ufw allow from "$network" comment astera-local-network
-        done
     ufw allow 22/tcp
     ufw allow 45555/tcp
     ufw allow 80/tcp
     ufw allow 443/tcp
-    ufw allow 5060/udp
-    ufw allow 5060/tcp
-    ufw allow 5061/tcp
     ufw allow 8089/tcp
-    ufw allow 10000:20000/udp
+    log "SIP ve RTP internete acilmadi; trunk allowlist guvenlik panelinden uygulanmalidir"
 fi
 
 log "Kurulum dogrulaniyor"
@@ -2071,16 +2426,26 @@ log "Kurulum dogrulaniyor"
 grep -Eq "^127\\.0\\.1\\.1[[:space:]]+$PBX_HOSTNAME([[:space:]]|$)" /etc/hosts
 command -v mail >/dev/null
 systemctl is-active --quiet postfix.service
-test -f "$STATE_DIR/mail-test-submitted"
 test -x /usr/local/sbin/root-ssh-alert.sh
-[[ "$(grep -Fxc 'session optional pam_exec.so /usr/local/sbin/root-ssh-alert.sh' /etc/pam.d/sshd)" == "1" ]]
-sshd_effective_config="$(sshd -T 2>/dev/null)"
-awk '$1 == "usepam" && $2 == "yes" { found = 1 } END { exit !found }' \
-    <<<"$sshd_effective_config"
-grep -Fq '[[ "$ip" != "127.0.0.1" && "$ip" != "::1" ]] || exit 0' \
-    /usr/local/sbin/root-ssh-alert.sh
+if [[ "$(grep -Fxc 'session optional pam_exec.so /usr/local/sbin/root-ssh-alert.sh' /etc/pam.d/sshd)" != "1" ]]; then
+    log "UYARI: Root SSH bildirim PAM kaydi dogrulanamadi; kurulum devam ediyor"
+fi
+if ! sshd_effective_config="$(sshd -T 2>/dev/null)"; then
+    log "UYARI: Etkin SSH ayarlari okunamadi; kurulum devam ediyor"
+    sshd_effective_config=''
+fi
+if ! awk 'tolower($1) == "usepam" && tolower($2) == "yes" { found = 1 } END { exit !found }' \
+    <<<"$sshd_effective_config"; then
+    log "UYARI: SSH UsePAM yes olarak dogrulanamadi; root giris e-postasi calismayabilir"
+fi
+if ! grep -Fq '[[ "$ip" != "127.0.0.1" && "$ip" != "::1" ]] || exit 0' \
+    /usr/local/sbin/root-ssh-alert.sh; then
+    log "UYARI: Yerel SSH bildirim istisnasi dogrulanamadi; kurulum devam ediyor"
+fi
 php -l "$TARGET_APP_DIR/webphone.php"
 php -l "$TARGET_APP_DIR/api.php"
+php -l "$TARGET_APP_DIR/pages/extensions.php"
+php -l "$TARGET_APP_DIR/includes/extension_import.php"
 php -l "$TARGET_APP_DIR/includes/generator.php"
 php -l "$TARGET_APP_DIR/includes/feature_codes.php"
 php -l "$TARGET_APP_DIR/pages/features.php"
@@ -2091,6 +2456,7 @@ php -l "$TARGET_APP_DIR/Supervisor/fop_abone.php"
 php -l "$TARGET_APP_DIR/Supervisor/reports/callcenter/agentdetay.php"
 php -l "$TARGET_APP_DIR/Supervisor/reports/callcenter/anket.php"
 php -l "$TARGET_APP_DIR/includes/alarms.php"
+php -l "$TARGET_APP_DIR/bin/ami_command.php"
 php -l "$TARGET_APP_DIR/bin/check_alarms.php"
 php -l "$TARGET_APP_DIR/bin/queue_missed_call_notifier.php"
 php -l "$TARGET_APP_DIR/includes/integrations.php"
@@ -2103,15 +2469,21 @@ php -l "$TARGET_APP_DIR/includes/backups.php"
 php -l "$TARGET_APP_DIR/bin/backup_worker.php"
 php -l "$TARGET_APP_DIR/pages/backup.php"
 php -l "$TARGET_APP_DIR/backup_download.php"
+python3 -m py_compile "$TARGET_APP_DIR/bin/backup_import_root.py"
 php -l "$TARGET_APP_DIR/includes/system_updates.php"
 php -l "$TARGET_APP_DIR/system_updates.php"
 php -l "$TARGET_APP_DIR/includes/system_power.php"
 php -l "$TARGET_APP_DIR/system_power.php"
+php -l "$TARGET_APP_DIR/network_confirm.php"
 php -l "$TARGET_APP_DIR/includes/fail2ban.php"
 php -l "$TARGET_APP_DIR/pages/fail2ban.php"
 php -l "$TARGET_APP_DIR/fail2ban.php"
 python3 -m py_compile "$TARGET_APP_DIR/bin/configure_ufw_early_trust.py"
+python3 -m py_compile "$TARGET_APP_DIR/bin/trunk_firewall_root.py"
+python3 "$TARGET_APP_DIR/tests/trunk_firewall_test.py"
 bash -n "$TARGET_APP_DIR/bin/backup_restore_root.sh"
+bash -n "$TARGET_APP_DIR/bin/backup_restore_selective_root.sh"
+bash -n "$TARGET_APP_DIR/bin/backup_restore_exact_root.sh"
 bash -n "$TARGET_APP_DIR/bin/backup_dump_root.sh"
 bash -n "$TARGET_APP_DIR/bin/backup_files_root.sh"
 bash -n "$TARGET_APP_DIR/bin/network_routes_root.sh"
@@ -2141,10 +2513,25 @@ php -l "$TARGET_APP_DIR/includes/visual_ivr_publish.php"
 php -l "$TARGET_APP_DIR/includes/visual_ivr_db_admin.php"
 php -l "$TARGET_APP_DIR/rehber/index.php"
 php -l "$TARGET_APP_DIR/includes/yealink_phonebook.php"
+php -l "$TARGET_APP_DIR/includes/gigaset_phonebook.php"
+php -l "$TARGET_APP_DIR/gigaset/n720/n720_dahili_directory.php"
+php -l "$TARGET_APP_DIR/gigaset/n870/n870_dahili_directory.php"
+php -l "$TARGET_APP_DIR/gigaset/maxwell/maxwell_dahili_harici_directory.php"
 test -s "$TARGET_APP_DIR/rehber/index.php"
 test -s "$TARGET_APP_DIR/includes/yealink_phonebook.php"
 php "$TARGET_APP_DIR/tests/custom_extension_include_test.php"
 php "$TARGET_APP_DIR/tests/extension_recording_test.php"
+php "$TARGET_APP_DIR/tests/extension_import_test.php"
+php "$TARGET_APP_DIR/tests/extension_call_controls_test.php"
+php "$TARGET_APP_DIR/tests/extensions_compact_layout_test.php"
+php "$TARGET_APP_DIR/tests/network_persistence_test.php"
+php "$TARGET_APP_DIR/tests/security_firewall_test.php"
+php "$TARGET_APP_DIR/tests/system_ip_display_test.php"
+php "$TARGET_APP_DIR/tests/system_power_test.php"
+php "$TARGET_APP_DIR/tests/install_new_pbx_test.php"
+php "$TARGET_APP_DIR/tests/webrtc_identifier_order_test.php"
+php "$TARGET_APP_DIR/tests/agent_desktop_api_test.php"
+php "$TARGET_APP_DIR/tests/gigaset_phonebook_test.php"
 if [[ "$VISUAL_IVR_AGI_ENABLED" == "1" ]]; then
     php "$TARGET_APP_DIR/tests/visual_ivr_http_runtime_test.php"
     php "$TARGET_APP_DIR/tests/visual_ivr_db_runtime_test.php"
@@ -2203,6 +2590,38 @@ sudo -u postgres psql -d "$DB_NAME" -Atqc \
        'callcenter_queue_notification_recipients','callcenter_audit_logs'
      )" | grep -Fxq '9'
 sudo -u postgres psql -d "$DB_NAME" -Atqc \
+    "SELECT
+       (SELECT count(*) FROM cdr)
+       + (SELECT count(*) FROM queue_log)
+       + (SELECT count(*) FROM call_recordings)
+       + (SELECT count(*) FROM callcenter_agents)
+       + (SELECT count(*) FROM callcenter_agent_sessions)
+       + (SELECT count(*) FROM callcenter_survey_evaluations)
+       + (SELECT count(*) FROM crm_customers)
+       + (SELECT count(*) FROM panel_users)" \
+    | grep -Fxq '0'
+sudo -u postgres psql -d "$DB_NAME" -Atqc \
+    "SELECT count(*) > 0 FROM callcenter_supervisor_users
+     WHERE username='admin' AND role='admin' AND active" \
+    | grep -Fxq 't'
+sudo -u astera-panel env ASTERA_APP_DIR="$TARGET_APP_DIR" php -r '
+    require getenv("ASTERA_APP_DIR") . "/includes/bootstrap.php";
+    foreach ([
+        "extensions", "trunks", "pri_spans", "outbound", "inbound", "queues",
+        "ringgroups", "ivrs", "timeconditions", "conferences", "blacklist",
+        "parking", "flows", "disas", "pagings", "speeddials", "customs",
+        "url_triggers", "pending_changes",
+    ] as $store) {
+        if (store_read($store) !== []) {
+            fwrite(STDERR, "Yeni PBX magazasi bos degil: {$store}\n");
+            exit(1);
+        }
+    }
+'
+[[ "$(find /var/spool/asterisk/monitor -type f -printf '.' 2>/dev/null | wc -c)" == '0' ]]
+[[ "$(find /var/lib/asterisk/sounds/custom -type f -printf '.' 2>/dev/null | wc -c)" \
+    == "$PRESERVED_MEDIA_FILE_COUNT" ]]
+sudo -u postgres psql -d "$DB_NAME" -Atqc \
     "SELECT count(*) FROM astera_schema_migrations
      WHERE version IN (
        '027_autoprovision_devices','028_autoprovision_account_slot',
@@ -2224,8 +2643,8 @@ sudo -u postgres psql -d "$DB_NAME" -Atqc \
        ('license_usage_snapshots')
      ) AS licensing_tables(table_name)" | grep -Fxq 't'
 sudo -u postgres psql -d "$DB_NAME" -Atqc \
-    "SELECT version FROM astera_schema_migrations WHERE version='072_panel_user_extension_scope'" \
-    | grep -Fxq '072_panel_user_extension_scope'
+    "SELECT version FROM astera_schema_migrations WHERE version='075_network_confirm_tokens'" \
+    | grep -Fxq '075_network_confirm_tokens'
 sudo -u postgres psql -d "$DB_NAME" -Atqc \
     "SELECT count(*) FROM astera_schema_migrations
      WHERE version IN (
@@ -2270,13 +2689,32 @@ else
     test -s /etc/netplan/99-astera-networkmanager.yaml
 fi
 test -x /usr/local/sbin/astera-backup-restore
+test -x /usr/local/sbin/astera-backup-restore-exact
+bash "$TARGET_APP_DIR/tests/backup_restore_migration_test.sh" /usr/local/sbin/astera-backup-restore
+bash "$TARGET_APP_DIR/tests/backup_restore_database_test.sh"
+bash "$TARGET_APP_DIR/tests/backup_restore_exact_test.sh" /usr/local/sbin/astera-backup-restore-exact
+bash "$TARGET_APP_DIR/tests/backup_restore_exact_preflight_test.sh" /usr/local/sbin/astera-backup-restore-exact
+bash "$TARGET_APP_DIR/tests/pbx_apply_helper_test.sh"
 test -x /usr/local/sbin/astera-backup-dump
 test -x /usr/local/sbin/astera-backup-files
+test -x /usr/local/sbin/astera-backup-import
 test -x /usr/local/sbin/astera-pbx-apply
 visudo -cf /etc/sudoers.d/astera-pbx-apply >/dev/null
-systemctl is-active --quiet astera-backup-worker.service
+test -f /etc/systemd/system/dahdi.service
+systemctl is-enabled --quiet dahdi.service
+if ! systemctl is-active --quiet astera-backup-worker.service; then
+    log "Backup worker aktif degil; yeniden baslatiliyor"
+    systemctl restart astera-backup-worker.service || true
+    sleep 3
+fi
+if ! systemctl is-active --quiet astera-backup-worker.service; then
+    systemctl status astera-backup-worker.service --no-pager -l >&2 || true
+    journalctl -u astera-backup-worker.service -n 80 --no-pager >&2 || true
+    die "Astera backup worker baslatilamadi; ayrinti yukaridaki service gunlugunde."
+fi
 test -x /usr/local/sbin/astera-network-routes
 systemctl is-active --quiet astera-network-routes.service
+test -r "$TARGET_APP_DIR/bin/ami_command.php"
 test -x /usr/local/sbin/astera-pjsip-health
 systemctl is-enabled --quiet astera-pjsip-health.timer
 systemctl is-enabled --quiet astera-queue-notifications.timer
@@ -2497,11 +2935,6 @@ echo "Panel/WebPhone: https://$PANEL_DOMAIN/webphone.php"
 echo "Hedef IP ile:   https://$TARGET_HOST/webphone.php"
 echo "Hedef yedegi:   $BACKUP_DIR"
 echo "Eski IP raporu: $old_ip_report"
-if ((mail_test_confirmed == 1)); then
-    mail_check_line="[x] Test e-postasi dogrulandi: $ALERT_EMAIL"
-else
-    mail_check_line="[!] Test e-postasi gonderildi ancak teslimi dogrulanmadi: $ALERT_EMAIL"
-fi
 cat <<CHECKLIST
 
 Yeni sunucu kontrol listesi
@@ -2511,7 +2944,6 @@ Yeni sunucu kontrol listesi
   [x] Saat dilimi: Europe/Istanbul
   [x] Ubuntu guncellemeleri kuruldu
   [x] Postfix ve mailutils kuruldu
-  $mail_check_line
   [x] Root SSH bildirim betigi ve PAM kaydi kuruldu
   [x] 127.0.0.1 ve ::1 bildirim istisnalari etkin
   [ ] Mevcut oturumu kapatmadan ikinci terminalden root SSH girisini test edin

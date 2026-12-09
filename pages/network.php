@@ -97,7 +97,7 @@ foreach ($liveRoutes as $route) {
                 <div><span>MAC adresi</span><strong><?= e((string) ($live['mac_address'] ?: '—')) ?></strong></div>
             </div>
         </header>
-        <form class="network-interface-form">
+        <form class="network-interface-form" method="post" action="index.php?p=network">
             <input type="hidden" name="interface_name" value="<?= e($name) ?>">
             <div class="network-setting-grid">
                 <section class="network-step-card">
@@ -132,6 +132,7 @@ foreach ($liveRoutes as $route) {
                         </label>
                     </div>
                     <p class="network-method-help" data-network-method-help></p>
+                    <p class="network-method-help" data-network-security-preview></p>
                 </section>
 
                 <section class="network-step-card">
@@ -185,6 +186,7 @@ foreach ($liveRoutes as $route) {
                     <button class="btn" type="button" data-network-save>1. Ayarı kaydet</button>
                     <button class="btn danger" type="button" data-network-apply>2. Kaydet ve uygula</button>
                     <button class="btn primary" type="button" data-network-confirm
+                        data-network-pending="<?= $pendingConfirmation ? '1' : '0' ?>"
                         <?= $pendingConfirmation ? '' : 'disabled' ?>>3. Çalıştığını onayla</button>
                 </div>
             </section>

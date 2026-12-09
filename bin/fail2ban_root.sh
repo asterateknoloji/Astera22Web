@@ -10,6 +10,7 @@ MAIL_CONFIG=/etc/astera/fail2ban-mail.conf
 MAIL_ACTION=/etc/fail2ban/action.d/astera-mail.conf
 SSH_PREAUTH_FILTER=/etc/fail2ban/filter.d/sshd-preauth.conf
 SSH_PREAUTH_JAIL=/etc/fail2ban/jail.d/sshd-preauth.local
+SSH_JAIL=/etc/fail2ban/jail.d/astera-sshd.local
 ACTION="${1:-status}"
 shift || true
 
@@ -64,7 +65,7 @@ status() {
     printf 'bantime\t%s\n' "$(setting bantime 86400)"
     printf 'findtime\t%s\n' "$(setting findtime 600)"
     printf 'maxretry\t%s\n' "$(setting maxretry 5)"
-    printf 'ignoreip\t%s\n' "$(setting ignoreip '127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16')"
+    printf 'ignoreip\t%s\n' "$(setting ignoreip '127.0.0.0/8 ::1')"
     if [[ -r "$MAIL_CONFIG" ]]; then
         # shellcheck disable=SC1090
         source "$MAIL_CONFIG"
@@ -111,10 +112,7 @@ import sys
 
 tokens = sys.argv[1].replace(",", " ").split()
 networks = []
-fixed = {
-    "127.0.0.0/8", "::1/128", "10.0.0.0/8",
-    "172.16.0.0/12", "192.168.0.0/16",
-}
+fixed = {"127.0.0.0/8", "::1/128"}
 for token in tokens:
     try:
         network = str(ipaddress.ip_network(token, strict=False))
@@ -128,6 +126,10 @@ PY
 
     install -d -m 0755 /etc/fail2ban/jail.d /etc/fail2ban/filter.d /etc/fail2ban/action.d
     install -d -m 0750 -o root -g astera-panel /etc/astera
+    install -d -m 0750 -o asterisk -g asterisk /var/log/asterisk
+    touch /var/log/asterisk/security.log
+    chown asterisk:asterisk /var/log/asterisk/security.log
+    chmod 0640 /var/log/asterisk/security.log
     cat >"$MAIL_ACTION" <<'EOF'
 [Definition]
 actionban = /usr/local/sbin/astera-fail2ban-mail '<ip>' '<name>' '<failures>'
@@ -140,7 +142,7 @@ EOF
     chown root:astera-panel "$MAIL_CONFIG"
     chmod 0640 "$MAIL_CONFIG"
 
-    local preauth_filter_backup="" preauth_jail_backup=""
+    local preauth_filter_backup="" preauth_jail_backup="" ssh_jail_backup=""
     if [[ -f "$SSH_PREAUTH_FILTER" ]]; then
         preauth_filter_backup="$(mktemp /var/tmp/astera-sshd-preauth-filter.XXXXXX)"
         cp -a "$SSH_PREAUTH_FILTER" "$preauth_filter_backup"
@@ -148,6 +150,10 @@ EOF
     if [[ -f "$SSH_PREAUTH_JAIL" ]]; then
         preauth_jail_backup="$(mktemp /var/tmp/astera-sshd-preauth-jail.XXXXXX)"
         cp -a "$SSH_PREAUTH_JAIL" "$preauth_jail_backup"
+    fi
+    if [[ -f "$SSH_JAIL" ]]; then
+        ssh_jail_backup="$(mktemp /var/tmp/astera-sshd-jail.XXXXXX)"
+        cp -a "$SSH_JAIL" "$ssh_jail_backup"
     fi
     cat >"$SSH_PREAUTH_FILTER" <<'EOF'
 [Definition]
@@ -163,19 +169,36 @@ enabled = $enabled
 filter = sshd-preauth
 backend = systemd
 journalmatch = _SYSTEMD_UNIT=ssh.service
-port = 45555
+port = 22,45555,45556
 protocol = tcp
 usedns = no
 maxretry = 3
 findtime = 600
 bantime = $bantime
-ignoreip = 127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 $ignoreip
+ignoreip = 127.0.0.0/8 ::1 $ignoreip
 action = %(action_)s
 EOF
     if [[ "$mail_enabled" == yes ]]; then
         printf '         astera-mail\n' >>"$SSH_PREAUTH_JAIL"
     fi
     chmod 0644 "$SSH_PREAUTH_JAIL"
+    cat >"$SSH_JAIL" <<EOF
+[sshd]
+enabled = $enabled
+backend = systemd
+port = 22,45555,45556
+protocol = tcp
+usedns = no
+maxretry = $maxretry
+findtime = $findtime
+bantime = $bantime
+ignoreip = 127.0.0.0/8 ::1 $ignoreip
+action = %(action_)s
+EOF
+    if [[ "$mail_enabled" == yes ]]; then
+        printf '         astera-mail\n' >>"$SSH_JAIL"
+    fi
+    chmod 0644 "$SSH_JAIL"
 
     local temp backup=""
     temp="$(mktemp /etc/fail2ban/jail.d/.astera-asterisk.XXXXXX)"
@@ -195,7 +218,7 @@ usedns = no
 maxretry = $maxretry
 findtime = $findtime
 bantime = $bantime
-ignoreip = 127.0.0.0/8 ::1 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 $ignoreip
+ignoreip = 127.0.0.0/8 ::1 $ignoreip
 EOF
     if [[ "$mail_enabled" == yes ]]; then
         cat >>"$temp" <<'EOF'
@@ -221,12 +244,18 @@ EOF
         else
             rm -f "$SSH_PREAUTH_JAIL"
         fi
+        if [[ -n "$ssh_jail_backup" ]]; then
+            mv "$ssh_jail_backup" "$SSH_JAIL"
+        else
+            rm -f "$SSH_JAIL"
+        fi
         cat /var/tmp/astera-fail2ban-test.log >&2
         die 'Fail2ban yapılandırması geçersiz.'
     fi
     [[ -z "$backup" ]] || rm -f "$backup"
     [[ -z "$preauth_filter_backup" ]] || rm -f "$preauth_filter_backup"
     [[ -z "$preauth_jail_backup" ]] || rm -f "$preauth_jail_backup"
+    [[ -z "$ssh_jail_backup" ]] || rm -f "$ssh_jail_backup"
     systemctl enable fail2ban.service >/dev/null
     systemctl restart fail2ban.service
     systemctl is-active --quiet fail2ban.service || die 'Fail2ban servisi başlatılamadı.'
@@ -238,6 +267,10 @@ EOF
         done
         fail2ban-client status "$JAIL" >/dev/null 2>&1 \
             || die 'Asterisk jail başlatılamadı.'
+        fail2ban-client status sshd >/dev/null 2>&1 \
+            || die 'SSH jail başlatılamadı.'
+        fail2ban-client status sshd-preauth >/dev/null 2>&1 \
+            || die 'SSH preauth jail başlatılamadı.'
     fi
     printf 'OK\tFail2ban Asterisk koruması güncellendi.\n'
 }
@@ -323,10 +356,181 @@ PY
     printf 'OK\tIP adresi kalıcı izin listesine eklendi ve engeli kaldırıldı.\n'
 }
 
+allow_network() {
+    (($# == 1)) || die 'Tek bir IPv4 ağı zorunludur.'
+    local network="$1" canonical backup_dir config jail_name
+    canonical="$(python3 - "$network" <<'PY'
+import ipaddress
+import sys
+network = ipaddress.ip_network(sys.argv[1], strict=False)
+if network.version != 4 or network.prefixlen == 0:
+    raise SystemExit("Geçerli ve sınırlı bir IPv4 ağı girin.")
+print(network)
+PY
+)" || die 'Geçerli ve sınırlı bir IPv4 ağı girin.'
+    backup_dir="$(mktemp -d /var/tmp/astera-fail2ban-network.XXXXXX)"
+    for config in "$CONFIG" "$SSH_PREAUTH_JAIL" "$SSH_JAIL"; do
+        [[ -f "$config" ]] || continue
+        cp -a "$config" "$backup_dir/$(basename "$config")"
+        python3 - "$config" "$canonical" <<'PY'
+import ipaddress
+import re
+import sys
+
+path, value = sys.argv[1:]
+lines = open(path, encoding="utf-8").read().splitlines()
+network = str(ipaddress.ip_network(value, strict=False))
+for index, line in enumerate(lines):
+    if not re.match(r"^\s*ignoreip\s*=", line, re.I):
+        continue
+    values = line.split("=", 1)[1].split()
+    normalized = []
+    for item in values:
+        try:
+            normalized.append(str(ipaddress.ip_network(item, strict=False)))
+        except ValueError:
+            normalized.append(item)
+    if network not in normalized:
+        values.append(network)
+    lines[index] = "ignoreip = " + " ".join(dict.fromkeys(values))
+    break
+else:
+    raise SystemExit("ignoreip ayarı bulunamadı: " + path)
+with open(path, "w", encoding="utf-8") as handle:
+    handle.write("\n".join(lines) + "\n")
+PY
+    done
+    if ! fail2ban-client -t >/var/tmp/astera-fail2ban-test.log 2>&1; then
+        for config in "$CONFIG" "$SSH_PREAUTH_JAIL" "$SSH_JAIL"; do
+            [[ -f "$backup_dir/$(basename "$config")" ]] \
+                && cp -a "$backup_dir/$(basename "$config")" "$config"
+        done
+        rm -rf "$backup_dir"
+        cat /var/tmp/astera-fail2ban-test.log >&2
+        die 'Fail2ban güvenilir ağ yapılandırması geçersiz.'
+    fi
+    fail2ban-client reload >/dev/null
+    for jail_name in "$JAIL" sshd sshd-preauth; do
+        fail2ban-client status "$jail_name" >/dev/null 2>&1 || continue
+        fail2ban-client set "$jail_name" addignoreip "$canonical" >/dev/null
+        fail2ban-client set "$jail_name" unbanip "$canonical" >/dev/null 2>&1 || true
+    done
+    rm -rf "$backup_dir"
+    printf 'OK\tAğ tüm yönetilen Fail2ban jail izin listelerine eklendi.\n'
+}
+
+sync_management() {
+    (($# == 1)) || die 'Kullanım: sync-management "CIDR ..."'
+    local networks backup_dir config ssh_created=no
+    networks="$(python3 - "$1" <<'PY'
+import ipaddress
+import sys
+
+values = ["127.0.0.0/8", "::1"]
+for token in sys.argv[1].replace(",", " ").split():
+    network = ipaddress.ip_network(token, strict=False)
+    if network.version != 4 or network.prefixlen == 0:
+        raise SystemExit("Geçersiz yönetim ağı: " + token)
+    values.append(str(network))
+print(" ".join(dict.fromkeys(values)))
+PY
+)" || die 'Yönetim ağları doğrulanamadı.'
+    backup_dir="$(mktemp -d /var/tmp/astera-fail2ban-management.XXXXXX)"
+    install -d -m 0755 /etc/fail2ban/jail.d
+    if [[ ! -f "$SSH_JAIL" ]]; then
+        ssh_created=yes
+        cat >"$SSH_JAIL" <<EOF
+[sshd]
+enabled = true
+backend = systemd
+port = 22,45555,45556
+protocol = tcp
+usedns = no
+maxretry = 5
+findtime = 600
+bantime = 86400
+ignoreip = $networks
+EOF
+        chmod 0644 "$SSH_JAIL"
+    fi
+    for config in "$CONFIG" "$SSH_PREAUTH_JAIL" "$SSH_JAIL"; do
+        [[ -f "$config" ]] || continue
+        if [[ "$config" != "$SSH_JAIL" || "$ssh_created" == no ]]; then
+            cp -a "$config" "$backup_dir/$(basename "$config")"
+        fi
+        ensure_enabled=no
+        [[ "$config" != "$SSH_JAIL" ]] || ensure_enabled=yes
+        python3 - "$config" "$networks" "$ensure_enabled" <<'PY'
+import os
+import re
+import sys
+import tempfile
+
+path, values, ensure_enabled = sys.argv[1:]
+lines = open(path, encoding="utf-8").read().splitlines()
+for index, line in enumerate(lines):
+    if re.match(r"^\s*ignoreip\s*=", line, re.I):
+        lines[index] = "ignoreip = " + values
+        break
+else:
+    raise SystemExit("ignoreip ayarı bulunamadı: " + path)
+if path.endswith(("astera-sshd.local", "sshd-preauth.local")):
+    for index, line in enumerate(lines):
+        if re.match(r"^\s*port\s*=", line, re.I):
+            lines[index] = "port = 22,45555,45556"
+            break
+if ensure_enabled == "yes":
+    for index, line in enumerate(lines):
+        if re.match(r"^\s*enabled\s*=", line, re.I):
+            lines[index] = "enabled = true"
+            break
+    else:
+        for index, line in enumerate(lines):
+            if line.strip().lower() == "[sshd]":
+                lines.insert(index + 1, "enabled = true")
+                break
+        else:
+            raise SystemExit("sshd bölümü bulunamadı: " + path)
+fd, temporary = tempfile.mkstemp(prefix=".astera-fail2ban.", dir=os.path.dirname(path), text=True)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write("\n".join(lines) + "\n")
+    os.chmod(temporary, os.stat(path).st_mode)
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
+    done
+    if ! fail2ban-client -t >/var/tmp/astera-fail2ban-test.log 2>&1; then
+        for config in "$CONFIG" "$SSH_PREAUTH_JAIL" "$SSH_JAIL"; do
+            [[ -f "$backup_dir/$(basename "$config")" ]] \
+                && cp -a "$backup_dir/$(basename "$config")" "$config"
+        done
+        [[ "$ssh_created" == no ]] || rm -f "$SSH_JAIL"
+        rm -rf "$backup_dir"
+        cat /var/tmp/astera-fail2ban-test.log >&2
+        die 'Fail2ban yönetim ağı yapılandırması geçersiz.'
+    fi
+    systemctl enable fail2ban.service >/dev/null
+    systemctl restart fail2ban.service
+    systemctl is-active --quiet fail2ban.service || die 'Fail2ban servisi başlatılamadı.'
+    local attempt
+    for attempt in {1..30}; do
+        fail2ban-client status sshd >/dev/null 2>&1 && break
+        sleep 0.1
+    done
+    fail2ban-client status sshd >/dev/null 2>&1 || die 'Fail2ban sshd jail etkin değil.'
+    rm -rf "$backup_dir"
+    printf 'OK\tFail2ban ignoreip yönetim ağlarından üretildi ve sshd jail etkin.\n'
+}
+
 case "$ACTION" in
     status) status ;;
     configure) configure "$@" ;;
     banip|unbanip) ip_action "$@" ;;
     allowip) allow_ip "$@" ;;
-    *) die 'Kullanım: status|configure|banip|unbanip|allowip' ;;
+    allownetwork) allow_network "$@" ;;
+    sync-management) sync_management "$@" ;;
+    *) die 'Kullanım: status|configure|banip|unbanip|allowip|allownetwork|sync-management' ;;
 esac

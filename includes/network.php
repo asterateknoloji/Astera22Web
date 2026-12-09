@@ -9,19 +9,61 @@ function network_interface_name(string $value): string
 
 function network_live_primary_ipv4(): string
 {
+    return (string) network_live_primary_info()['ip'];
+}
+
+function network_live_primary_info(int $cacheSeconds = 5): array
+{
+    $cacheKey = 'astera.network.primary.v1';
+    if ($cacheSeconds > 0 && function_exists('apcu_fetch')) {
+        $cached = apcu_fetch($cacheKey, $success);
+        if ($success && is_array($cached) && !empty($cached['ip'])) {
+            return $cached;
+        }
+    }
+    $info = ['interface' => '', 'ip' => '', 'cidr' => ''];
     $output = [];
     $exitCode = 0;
-    exec('/usr/sbin/ip -4 route get 1.1.1.1 2>/dev/null', $output, $exitCode);
-    if ($exitCode === 0 && preg_match('/\bsrc\s+([0-9.]+)/', implode(' ', $output), $match)) {
-        $ip = (string) ($match[1] ?? '');
-        if (filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-            return $ip;
+    exec('/usr/sbin/ip -j -4 route get 1.1.1.1 2>/dev/null', $output, $exitCode);
+    $route = $exitCode === 0 ? json_decode(implode("\n", $output), true) : null;
+    if (is_array($route) && isset($route[0]) && is_array($route[0])) {
+        $interface = network_interface_name((string) ($route[0]['dev'] ?? ''));
+        $ip = (string) ($route[0]['prefsrc'] ?? '');
+        if ($interface !== '' && filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            $info['interface'] = $interface;
+            $info['ip'] = $ip;
+            $addressOutput = [];
+            $addressExit = 0;
+            exec(
+                '/usr/sbin/ip -j -4 address show dev ' . escapeshellarg($interface) . ' 2>/dev/null',
+                $addressOutput,
+                $addressExit
+            );
+            $addresses = $addressExit === 0
+                ? json_decode(implode("\n", $addressOutput), true)
+                : null;
+            foreach ((array) ($addresses[0]['addr_info'] ?? []) as $address) {
+                if (
+                    (string) ($address['family'] ?? '') === 'inet'
+                    && (string) ($address['local'] ?? '') === $ip
+                ) {
+                    $prefix = (int) ($address['prefixlen'] ?? 0);
+                    $info['cidr'] = $prefix >= 1 && $prefix <= 32 ? $ip . '/' . $prefix : '';
+                    break;
+                }
+            }
         }
     }
     $requestHost = preg_replace('/:\d+$/', '', trim((string) ($_SERVER['HTTP_HOST'] ?? '')));
-    return filter_var($requestHost, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
-        ? $requestHost
-        : PBX_HOST;
+    if ($info['ip'] === '') {
+        $info['ip'] = filter_var($requestHost, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false
+            ? $requestHost
+            : PBX_HOST;
+    }
+    if ($cacheSeconds > 0 && function_exists('apcu_store')) {
+        apcu_store($cacheKey, $info, $cacheSeconds);
+    }
+    return $info;
 }
 
 function network_sidebar_addresses(): array
@@ -138,6 +180,27 @@ PY;
         . "fi\n";
 }
 
+function network_setting_matches_live(array $setting, array $live): bool
+{
+    $method = (string) ($setting['method'] ?? '');
+    $liveMethod = (string) ($live['method'] ?? '');
+    if ($method !== $liveMethod || (int) ($setting['mtu'] ?? 0) !== (int) ($live['mtu'] ?? 0)) {
+        return false;
+    }
+    if ($method === 'dhcp') {
+        return true;
+    }
+    $normalizeDns = static function (string $value): array {
+        $values = array_values(array_filter(array_map('trim', explode(',', $value))));
+        sort($values, SORT_STRING);
+        return $values;
+    };
+    return (string) ($setting['ipv4_cidr'] ?? '') === (string) ($live['ipv4_cidr'] ?? '')
+        && (string) ($setting['gateway'] ?? '') === (string) ($live['gateway'] ?? '')
+        && $normalizeDns((string) ($setting['dns_servers'] ?? ''))
+            === $normalizeDns((string) ($live['dns_servers'] ?? ''));
+}
+
 function network_sync_pbx_identity(string $interface, string $ipv4Cidr): void
 {
     $interface = network_interface_name($interface);
@@ -169,6 +232,9 @@ chown root:astera-panel /etc/astera/astera.env
 chmod 0640 /etc/astera/astera.env
 if [ -f /etc/nginx/sites-available/astera ]; then
     sed -i '/^[[:space:]]*fastcgi_param[[:space:]]\+ASTERA_PBX_HOST[[:space:]]/d' \
+        /etc/nginx/sites-available/astera
+    sed -E -i \
+        "s#^([[:space:]]*allow[[:space:]]+)[0-9.]+/[0-9]+;#\1${ASTERA_LOCAL_NET};#" \
         /etc/nginx/sites-available/astera
     nginx -t
     systemctl reload nginx
@@ -307,6 +373,111 @@ function network_save_setting(array $setting): void
     if (empty($result['ok']) || str_contains((string) ($result['output'] ?? ''), '[ISQL]ERROR')) {
         throw new RuntimeException('Ağ ayarı veritabanına kaydedilemedi: ' . (string) ($result['output'] ?? ''));
     }
+}
+
+function network_set_confirm_token(string $interface, string $token, int $ttlSeconds = 180): void
+{
+    $interface = network_interface_name($interface);
+    if ($interface === '' || preg_match('/^[a-f0-9]{48}$/D', $token) !== 1) {
+        throw new InvalidArgumentException('Ağ onay işlemi oluşturulamadı.');
+    }
+    $sql = 'UPDATE network_interface_settings SET confirm_token_hash='
+        . pbx_sql_literal(hash('sha256', $token))
+        . ',confirm_token_expires_at=now()+interval '
+        . pbx_sql_literal(max(60, min(600, $ttlSeconds)) . ' seconds')
+        . ' WHERE interface_name=' . pbx_sql_literal($interface);
+    $result = pbx_odbc_sql($sql);
+    if (empty($result['ok']) || str_contains((string) ($result['output'] ?? ''), '[ISQL]ERROR')) {
+        throw new RuntimeException('Ağ onay işlemi veritabanına kaydedilemedi.');
+    }
+}
+
+function network_setting_by_confirm_token(string $token): ?array
+{
+    if (preg_match('/^[a-f0-9]{48}$/D', $token) !== 1) {
+        return null;
+    }
+    $rows = pbx_relational_json_rows(
+        "SELECT interface_name, display_name, dept_id, method, ipv4_cidr, gateway, "
+        . "array_to_string(dns_servers, ',') AS dns_servers, mtu, connection_uuid, "
+        . "rollback_unit, backup_connection, confirmed, applied_at, updated_at, updated_by, "
+        . "confirm_token_expires_at "
+        . 'FROM network_interface_settings WHERE confirm_token_hash='
+        . pbx_sql_literal(hash('sha256', $token))
+        . ' AND confirm_token_expires_at>now() LIMIT 1'
+    );
+    return $rows[0] ?? null;
+}
+
+function network_pending_setting_is_ready(array $setting): bool
+{
+    $unit = trim((string) ($setting['rollback_unit'] ?? ''));
+    if ($unit === '' || !empty($setting['confirmed'])) {
+        return false;
+    }
+    $ready = pbx_ssh('test -f ' . escapeshellarg('/run/' . $unit . '.ready'));
+    if (!empty($ready['ok'])) {
+        return true;
+    }
+
+    // The transient systemd unit may already have been cleaned up while the
+    // applied address remains active. Prevent a stale DB row from permanently
+    // locking the network page when the live interface proves the change works.
+    $interface = network_interface_name((string) ($setting['interface_name'] ?? ''));
+    $expectedCidr = trim((string) ($setting['ipv4_cidr'] ?? ''));
+    if ($interface === '' || $expectedCidr === '') {
+        return false;
+    }
+    $live = pbx_ssh('ip -j -4 addr show dev ' . escapeshellarg($interface));
+    if (empty($live['ok'])) {
+        return false;
+    }
+    $decoded = json_decode(trim((string) ($live['output'] ?? '')), true);
+    if (!is_array($decoded)) {
+        return false;
+    }
+    foreach ($decoded as $device) {
+        foreach ((array) ($device['addr_info'] ?? []) as $address) {
+            $cidr = (string) ($address['local'] ?? '') . '/' . (string) ($address['prefixlen'] ?? '');
+            if (($address['family'] ?? '') === 'inet' && hash_equals($expectedCidr, $cidr)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function network_confirm_pending_setting(array $setting): string
+{
+    $unit = (string) ($setting['rollback_unit'] ?? '');
+    $backup = (string) ($setting['backup_connection'] ?? '');
+    if ($unit === '' || !empty($setting['confirmed'])) {
+        throw new RuntimeException('Onay bekleyen ağ değişikliği yok.');
+    }
+    $readyPath = '/run/' . $unit . '.ready';
+    if (!network_pending_setting_is_ready($setting)) {
+        throw new RuntimeException(
+            'Ağ değişikliği henüz başarıyla uygulanmadı. Yeni IP erişimini doğrulayıp tekrar deneyin.'
+        );
+    }
+    $result = pbx_ssh(
+        'systemctl stop ' . escapeshellarg($unit . '.timer') . ' '
+        . escapeshellarg($unit . '.service') . " 2>/dev/null || true\n"
+        . 'systemctl reset-failed ' . escapeshellarg($unit . '.service') . " 2>/dev/null || true\n"
+        . 'nmcli connection delete id ' . escapeshellarg($backup) . " >/dev/null 2>&1 || true\n"
+        . 'rm -f ' . escapeshellarg('/tmp/' . $unit . '.sh') . ' '
+        . escapeshellarg($readyPath)
+    );
+    $setting['confirmed'] = true;
+    $setting['rollback_unit'] = '';
+    $setting['backup_connection'] = '';
+    $setting['applied_at'] = '';
+    network_save_setting($setting);
+    pbx_odbc_sql(
+        'UPDATE network_interface_settings SET confirm_token_hash=NULL,confirm_token_expires_at=NULL '
+        . 'WHERE interface_name=' . pbx_sql_literal((string) $setting['interface_name'])
+    );
+    return (string) ($result['output'] ?? '');
 }
 
 function network_live_routes(): array
