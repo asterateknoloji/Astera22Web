@@ -3,6 +3,10 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/includes/bootstrap.php';
 require_login();
+if (!can_page('sounds')) {
+    http_response_code(403);
+    exit('Yetkisiz');
+}
 
 $dept = ast_sanitize_id((string) ($_GET['dept'] ?? current_dept_id() ?? ''));
 $kind = (string) ($_GET['kind'] ?? 'sound') === 'moh' ? 'moh' : 'sound';

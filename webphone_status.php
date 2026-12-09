@@ -1,19 +1,46 @@
 <?php
 declare(strict_types=1);
 
+$agentScope = (string) ($_GET['scope'] ?? '') === 'agent';
+if ($agentScope) {
+    session_name('ASTERA_CALLCENTER_AGENT');
+}
 require_once __DIR__ . '/includes/bootstrap.php';
 
 header('Cache-Control: no-store, private');
 
-$extensionId = (string) ($_SESSION['webphone_extension_id'] ?? '');
-if ($extensionId === '') {
-    json_out(['ok' => false, 'error' => 'WebPhone oturumu gerekli'], 401);
+$extension = null;
+$adminExtensionId = trim((string) ($_GET['admin_extension_id'] ?? ''));
+if ($adminExtensionId !== '') {
+    if (empty($_SESSION['user'])) {
+        json_out(['ok' => false, 'error' => 'Panel oturumu gerekli'], 401);
+    }
+    foreach (scoped('extensions') as $candidate) {
+        if (hash_equals((string) ($candidate['id'] ?? ''), $adminExtensionId)) {
+            $extension = $candidate;
+            break;
+        }
+    }
+} elseif ($agentScope) {
+    $agent = (array) ($_SESSION['callcenter_agent'] ?? []);
+    $agentDept = (string) ($agent['dept_id'] ?? '');
+    $agentExtension = (string) ($agent['extension'] ?? '');
+    if ($agentDept !== '' && $agentExtension !== '') {
+        $extension = find_ext($agentDept, $agentExtension);
+    }
+} else {
+    $extensionId = (string) ($_SESSION['webphone_extension_id'] ?? '');
+    if ($extensionId !== '') {
+        $extension = find_by('extensions', 'id', $extensionId);
+    }
 }
-$extension = find_by('extensions', 'id', $extensionId);
 if (!$extension || empty($extension['webrtc'])) {
-    unset($_SESSION['webphone_extension_id']);
+    if (!$agentScope) {
+        unset($_SESSION['webphone_extension_id']);
+    }
     json_out(['ok' => false, 'error' => 'WebPhone erişimi kapalı'], 401);
 }
+$extensionId = (string) ($extension['id'] ?? '');
 $dept = ast_sanitize_id((string) ($extension['dept'] ?? ''));
 if ($dept === '') {
     json_out(['ok' => false, 'error' => 'Firma bilgisi bulunamadı'], 422);
@@ -115,10 +142,14 @@ function webphone_recent_calls(array $extension, string $dept): array
         $recordedForExtension = str_contains($recording, '-dahili_' . $exten . '-');
         $direction = '';
         $number = '';
-        if ($ownChannel && strlen($dst) > 6) {
+        if ($ownChannel && $dst !== '' && $dst !== $exten) {
             $direction = 'outgoing';
             $number = $dst;
-        } elseif (($ownDestination || $recordedForExtension) && strlen($src) > 6) {
+        } elseif (
+            ($ownDestination || $recordedForExtension)
+            && $src !== ''
+            && $src !== $exten
+        ) {
             $direction = 'incoming';
             $number = $src;
         }
@@ -129,13 +160,16 @@ function webphone_recent_calls(array $extension, string $dept): array
         if (isset($calls[$key])) {
             continue;
         }
-        $calls[$key] = [
-            'dir' => $direction === 'incoming' ? '↙' : '↗',
-            'direction' => $direction,
-            'num' => $number,
-            'ok' => (string) ($row['disposition'] ?? '') === 'ANSWERED',
-            'at' => substr((string) ($row['start'] ?? ''), 11, 8),
-        ];
+        $calls[$key] = array_merge(
+            extension_redact_identity($extension, $direction, [
+                'dir' => $direction === 'incoming' ? '↙' : '↗',
+                'direction' => $direction,
+                'num' => $number,
+                'ok' => (string) ($row['disposition'] ?? '') === 'ANSWERED',
+                'at' => substr((string) ($row['start'] ?? ''), 11, 8),
+            ]),
+            ['dial_num' => $number]
+        );
         if (count($calls) >= 10) {
             break;
         }
@@ -145,22 +179,23 @@ function webphone_recent_calls(array $extension, string $dept): array
 
 $status = pbx_blf_status($dept);
 $status = webphone_apply_blf_timers($status, $dept);
+$privacy = extension_identity_privacy($extension);
+foreach ((array) ($status['extensions'] ?? []) as &$state) {
+    $direction = (string) ($state['direction'] ?? '');
+    $peer = (string) ($state['peer'] ?? '');
+    if ($peer !== '') {
+        $state['peer_raw'] = $peer;
+    }
+    if ($direction !== '' && extension_identity_masked($extension, $direction)) {
+        $state['peer'] = extension_mask_phone_number($peer, $privacy);
+        $state['identity_masked'] = true;
+    }
+}
+unset($state);
+$status['privacy'] = $privacy;
 $status['recent_calls'] = webphone_recent_calls($extension, $dept);
 $urlTrigger = find_by('url_triggers', 'dept', $dept);
-if (
-    $urlTrigger
-    && !empty($urlTrigger['enabled'])
-    && in_array((string) ($urlTrigger['mode'] ?? 'both'), ['browser', 'both'], true)
-) {
-    $status['url_trigger'] = [
-        'url_template' => (string) ($urlTrigger['url_template'] ?? ''),
-        'trigger' => (string) ($urlTrigger['trigger'] ?? 'ring'),
-        'number_format' => (string) ($urlTrigger['number_format'] ?? 'digits'),
-        'dept' => $dept,
-    ];
-} else {
-    $status['url_trigger'] = null;
-}
+$status['url_trigger'] = browser_url_trigger_payload($urlTrigger ?: null, $extension, $dept);
 @file_put_contents(
     $cacheFile,
     json_encode($status, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES),

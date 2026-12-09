@@ -1,0 +1,16 @@
+[Unit]
+Description=Astera PBX planlı rapor e-postaları
+After=network-online.target postgresql.service postfix.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=astera-panel
+Group=astera-panel
+WorkingDirectory=/var/www/astera
+ExecStart=/usr/bin/php /var/www/astera/bin/report_mail_worker.php
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=full

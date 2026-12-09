@@ -1,4 +1,10 @@
 <?php
+if (!panel_user_can_listen_recordings()) {
+    http_response_code(403);
+    echo '<p class="alert bad">Ses kayıtlarını dinleme yetkiniz yok.</p>';
+    return;
+}
+
 $files = pbx_recordings(current_dept_id());
 $showEmpty = !empty($_GET['show_empty']);
 if (!$showEmpty) {

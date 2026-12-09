@@ -1,0 +1,22 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Visual IVR grid parser test</title>
+<div id="result">RUNNING</div>
+<script src="../assets/js/visual-ivr.js"></script>
+<script>
+(() => {
+    const expected = [
+        ['CustomerNo', 'channel', 'number', '1001', 'Müşteri no'],
+        ['HasAccount', '_', 'boolean', 'true', 'Sonuç']
+    ];
+    const actual = AsteraVisualIvr.parseClipboardGrid(
+        'CustomerNo\tchannel\tnumber\t1001\tMüşteri no\nHasAccount\t_\tboolean\ttrue\tSonuç'
+    );
+    const quoted = AsteraVisualIvr.parseClipboardGrid('"Customer\tNo"\t"line 1\nline 2"\n');
+    const passed = JSON.stringify(actual) === JSON.stringify(expected)
+        && JSON.stringify(quoted) === JSON.stringify([['Customer\tNo', 'line 1\nline 2']])
+        && AsteraVisualIvr.parseClipboardGrid('').length === 0;
+    document.getElementById('result').textContent = passed ? 'PASS' : 'FAIL';
+    document.title = passed ? 'PASS' : 'FAIL';
+})();
+</script>
